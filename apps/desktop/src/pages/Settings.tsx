@@ -1,9 +1,11 @@
 import { useState, type ReactNode } from "react";
+import { type AlertPrefs, loadAlertPrefs, saveAlertPrefs } from "../alerts";
 import { Cable, CircleAlert, CircleCheck, Info, Pencil, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { adapterDetails, egressLabel, egressName, groupReferences, sameAdapter, sortAdapters, usableEgresses } from "../configUtils";
 import { api, errorMessage } from "../api";
 import { AddressChip } from "../components/AddressChip";
-import { QuotaFields, describeQuota, formToQuota, quotaToForm } from "../components/QuotaFields";
+import { QuotaRows, SpeedRows, describeAmount, describeQuota, formToQuota, formToSpeed, quotaToForm, speedToForm } from "../components/Limits";
+import { Row, Rows, Section } from "../components/Rows";
 import { Card, Empty, Field, Pill, SubTabs, Toggle } from "../components/Form";
 import { ConfirmDialog, Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
@@ -60,6 +62,7 @@ export function Settings() {
       {section === "general" && (
         <AllowanceSection key={JSON.stringify([config.network.device_quota ?? null, config.network.week_starts ?? "mon"])} config={config} />
       )}
+      {section === "general" && <NotificationsSection />}
       {section === "access" && <LocalAccessSection key={JSON.stringify(config.network)} config={config} />}
       {section === "cable" && <AccessNetworkSection key={JSON.stringify(config.access_network)} config={config} />}
       {section === "groups" && <GroupsSection config={config} />}
@@ -221,37 +224,58 @@ function NetworkSection({ config }: { config: Config }) {
 function SpeedLimitSection({ config }: { config: Config }) {
   const { saveConfig } = useServiceCore();
   const saved = config.network.limit ?? null;
-  const [down, setDown] = useState(saved?.down_kbps?.toString() ?? "");
-  const [up, setUp] = useState(saved?.up_kbps?.toString() ?? "");
-  const error = [down, up].some((v) => v.trim() !== "" && !(Number(v) > 0 && Number.isInteger(Number(v))))
-    ? "Limits must be whole numbers above 0 (leave empty for unlimited)."
-    : undefined;
-  const downKbps = optNumber(down);
-  const upKbps = optNumber(up);
-  const dirty = downKbps !== (saved?.down_kbps ?? undefined) || upKbps !== (saved?.up_kbps ?? undefined);
+  const [form, setForm] = useState(() => speedToForm(saved));
+  const speed = formToSpeed(form);
+  const dirty = JSON.stringify(speed.limit ?? null) !== JSON.stringify(saved ? { down_kbps: saved.down_kbps ?? undefined, up_kbps: saved.up_kbps ?? undefined } : null);
   // Only the limit is written, so other settings changed meanwhile stay.
   const save = () =>
     saveConfig((c) => {
-      if (downKbps === undefined && upKbps === undefined) delete c.network.limit;
-      else c.network.limit = { down_kbps: downKbps, up_kbps: upKbps };
-    }, downKbps === undefined && upKbps === undefined ? "Speed limit removed" : "Speed limit saved");
+      if (speed.limit) c.network.limit = speed.limit;
+      else delete c.network.limit;
+    }, speed.limit ? "Speed limit saved" : "Speed limit removed");
 
   return (
-    <Card title="Speed limit for all devices" actions={<SaveButton dirty={dirty} disabled={!!error} onSave={save} />}>
+    <Card title="Speed limit for all devices" actions={<SaveButton dirty={dirty} disabled={!!speed.error} onSave={save} />}>
       <p className="muted card-intro">
         Shared by every device together. A device can also have a limit of its own: edit it on the Devices page.
       </p>
-      <div className="form-grid">
-        <Field label="Download (kbit/s)" error={error} hint={formatKbps(downKbps)}>
-          <input inputMode="numeric" value={down} onChange={(e) => setDown(e.target.value)} placeholder="Unlimited" />
-        </Field>
-        <Field label="Upload (kbit/s)" hint={formatKbps(upKbps)}>
-          <input inputMode="numeric" value={up} onChange={(e) => setUp(e.target.value)} placeholder="Unlimited" />
-        </Field>
-      </div>
+      <Rows>
+        <SpeedRows form={form} onChange={setForm} />
+      </Rows>
       {!config.network.transparent_routing && (
         <p className="muted small">Speed limits work while devices are routed through Captun (the switch above).</p>
       )}
+    </Card>
+  );
+}
+
+/**
+ * Which desktop notifications to show while Captun is open. Kept on this
+ * computer, for this user, and applied at once.
+ */
+function NotificationsSection() {
+  const [prefs, setPrefs] = useState<AlertPrefs>(loadAlertPrefs);
+  const set = (patch: Partial<AlertPrefs>) => {
+    const next = { ...prefs, ...patch };
+    setPrefs(next);
+    saveAlertPrefs(next);
+  };
+  return (
+    <Card title="Notifications">
+      <p className="muted card-intro">Shown by your system while Captun is open, even when its window is minimized.</p>
+      <div className="toggle-list">
+        <Toggle
+          label="A new device joins or waits to be allowed"
+          checked={prefs.newDevice}
+          onChange={(newDevice) => set({ newDevice })}
+        />
+        <Toggle
+          label="A device has used 80% of its data allowance, or all of it"
+          checked={prefs.allowance}
+          onChange={(allowance) => set({ allowance })}
+        />
+        <Toggle label="Last week's use, once a week" checked={prefs.weekly} onChange={(weekly) => set({ weekly })} />
+      </div>
     </Card>
   );
 }
@@ -291,18 +315,18 @@ function AllowanceSection({ config }: { config: Config }) {
         How much each device may use, counted for each device on its own. A device or a group can have an allowance of its own: edit
         it on the Devices page or under Groups. Its use is on the Usage page.
       </p>
-      <div className="form-grid">
-        <QuotaFields form={form} onChange={setForm} error={quota.error} />
-        <Field label="Weeks start on" hint="For allowances that start over each week.">
-          <select value={week} onChange={(e) => setWeek(e.target.value as Weekday)}>
+      <Rows>
+        <QuotaRows form={form} onChange={setForm} error={quota.error} />
+        <Row label="Weeks start on" hint="for allowances that start over every week">
+          <select className="input-m" value={week} onChange={(e) => setWeek(e.target.value as Weekday)}>
             {(Object.keys(WEEKDAY_NAME) as Weekday[]).map((d) => (
               <option key={d} value={d}>
                 {WEEKDAY_NAME[d]}
               </option>
             ))}
           </select>
-        </Field>
-      </div>
+        </Row>
+      </Rows>
       {!config.network.transparent_routing && (
         <p className="muted small">Data allowances work while devices are routed through Captun (Devices and safety, above).</p>
       )}
@@ -868,34 +892,29 @@ function GroupEditor({ initial, config, onClose }: { initial: GroupConfig | null
   const [name, setName] = useState(initial?.name ?? "");
   const [egress, setEgress] = useState(initial?.egress ?? "");
   const [dns, setDns] = useState(initial?.dns_upstream ?? "");
-  const [down, setDown] = useState(initial?.limit?.down_kbps?.toString() ?? "");
-  const [up, setUp] = useState(initial?.limit?.up_kbps?.toString() ?? "");
+  const [speedForm, setSpeedForm] = useState(() => speedToForm(initial?.limit));
   const [quotaForm, setQuotaForm] = useState(() => quotaToForm(initial?.quota));
+  const speed = formToSpeed(speedForm);
   const quota = formToQuota(quotaForm);
 
   const idError = initial
     ? null
     : id.trim() === ""
-      ? "ID is required."
+      ? "Required."
       : (config.group ?? []).some((g) => g.id === id.trim())
-        ? "This ID is already used."
+        ? "Already used."
         : null;
-  const limitError = [down, up].some((v) => v.trim() !== "" && !(Number(v) > 0 && Number.isInteger(Number(v))))
-    ? "Limits must be whole numbers above 0."
-    : null;
   const choices = usableEgresses(config);
   const egressOff = egress !== "" && !choices.some((e) => e.id === egress);
 
   const save = async () => {
-    const downKbps = optNumber(down);
-    const upKbps = optNumber(up);
     const group: GroupConfig = {
       id: initial?.id ?? id.trim(),
       name: opt(name),
       egress: opt(egress),
       dns_upstream: opt(dns),
       quota: quota.quota,
-      limit: downKbps !== undefined || upKbps !== undefined ? { down_kbps: downKbps, up_kbps: upKbps } : undefined,
+      limit: speed.limit,
     };
     const ok = await saveConfig((c) => {
       const list = c.group ?? [];
@@ -909,6 +928,7 @@ function GroupEditor({ initial, config, onClose }: { initial: GroupConfig | null
 
   return (
     <Modal
+      wide
       title={initial ? `Edit group ${initial.name ?? initial.id}` : "Add group"}
       onClose={onClose}
       footer={
@@ -916,53 +936,57 @@ function GroupEditor({ initial, config, onClose }: { initial: GroupConfig | null
           <button className="button" onClick={onClose}>
             Cancel
           </button>
-          <button className="button button-primary" disabled={!!idError || !!limitError || egressOff || !!quota.error} onClick={() => void save()}>
+          <button className="button button-primary" disabled={!!idError || !!speed.error || egressOff || !!quota.error} onClick={() => void save()}>
             Save
           </button>
         </>
       }
     >
-      <div className="form-grid">
-        <Field label="ID" error={idError}>
-          <input value={initial?.id ?? id} disabled={!!initial} onChange={(e) => setId(e.target.value)} spellCheck={false} />
-        </Field>
-        <Field label="Name">
-          <input value={name} onChange={(e) => setName(e.target.value)} />
-        </Field>
-        <Field label="Outbound" error={egressOff ? "This outbound is turned off; pick another or turn it on under Outbound." : null}>
-          <select value={egress} onChange={(e) => setEgress(e.target.value)}>
-            <option value="">Default ({egressLabel(config, config.network.default_egress)})</option>
-            {egressOff && <option value={egress}>{egressLabel(config, egress)} (off)</option>}
-            {choices.map((e) => (
-              <option key={e.id} value={e.id}>
-                {egressName(e)}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="DNS server">
-          <select value={dns} onChange={(e) => setDns(e.target.value)}>
-            <option value="">Default ({config.dns.default_upstream})</option>
-            {config.dns.upstream.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.id}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="Download speed limit (kbit/s)" error={limitError}>
-          <input inputMode="numeric" value={down} onChange={(e) => setDown(e.target.value)} placeholder="Unlimited" />
-        </Field>
-        <Field label="Upload speed limit (kbit/s)">
-          <input inputMode="numeric" value={up} onChange={(e) => setUp(e.target.value)} placeholder="Unlimited" />
-        </Field>
-        <QuotaFields
-          form={quotaForm}
-          onChange={setQuotaForm}
-          error={quota.error}
-          inherited={config.network.device_quota ? `Empty: ${describeQuota(config.network.device_quota)}, as every device has.` : "Empty: unlimited."}
-        />
+      <div className="dialog-columns">
+        <Rows>
+          <Section title="Group" />
+          <Row label="ID" error={idError} hint={initial ? undefined : "short, for rules"}>
+            <input className="input-l" value={initial?.id ?? id} disabled={!!initial} onChange={(e) => setId(e.target.value)} spellCheck={false} data-autofocus />
+          </Row>
+          <Row label="Name">
+            <input className="input-l" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Kids" />
+          </Row>
+          <Section title="Internet" />
+          <Row label="Outbound" error={egressOff ? "Turned off: pick another, or turn it on under Outbound." : null}>
+            <select className="input-l" value={egress} onChange={(e) => setEgress(e.target.value)}>
+              <option value="">Default ({egressLabel(config, config.network.default_egress)})</option>
+              {egressOff && <option value={egress}>{egressLabel(config, egress)} (off)</option>}
+              {choices.map((e) => (
+                <option key={e.id} value={e.id}>
+                  {egressName(e)}
+                </option>
+              ))}
+            </select>
+          </Row>
+          <Row label="DNS server">
+            <select className="input-l" value={dns} onChange={(e) => setDns(e.target.value)}>
+              <option value="">Default ({config.dns.default_upstream})</option>
+              {config.dns.upstream.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.id}
+                </option>
+              ))}
+            </select>
+          </Row>
+        </Rows>
+        <Rows>
+          <Section title="Speed limit" />
+          <SpeedRows form={speedForm} onChange={setSpeedForm} />
+          <Section title="Data allowance" />
+          <QuotaRows
+            form={quotaForm}
+            onChange={setQuotaForm}
+            error={quota.error}
+            inherited={config.network.device_quota ? `every device's: ${describeAmount(config.network.device_quota)}` : undefined}
+          />
+        </Rows>
       </div>
+      <p className="muted small">Each device in the group gets these on its own: its own speed limit and its own allowance.</p>
     </Modal>
   );
 }

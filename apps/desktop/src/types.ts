@@ -102,12 +102,20 @@ export interface DeviceUsage extends UsageBytes {
   mac: MacAddr;
 }
 
+/** One device's use in each stretch asked about. */
+export interface DeviceSeries {
+  mac: MacAddr;
+  buckets: UsageBytes[];
+}
+
 /** Data use between each two neighbouring times asked about, and per device. */
 export interface UsageReport {
   buckets: UsageBytes[];
   devices: DeviceUsage[];
   /** The oldest use kept (ms), if any is. */
   kept_since_ms: number | null;
+  /** Each device in each stretch, when asked for. */
+  series?: DeviceSeries[];
 }
 
 export interface GroupConfig {
@@ -132,6 +140,8 @@ export interface ClientProfile {
   egress?: EgressId | null;
   dns_upstream?: string | null;
   quota?: Quota | null;
+  /** Paused: no internet until then (ms); it comes back by itself. */
+  paused_until_ms?: number | null;
   limit?: RateLimit | null;
   inspect_tls: boolean;
   tls_consent?: TlsConsent | null;
@@ -212,9 +222,24 @@ export type EgressConfig = {
   id: EgressId;
   name?: string | null;
   udp?: UdpPolicy;
+  /** Where its traffic goes while it stops working, instead of being cut off. */
+  fallback?: EgressId | null;
   /** Omitted means on. A turned-off egress stays listed but nothing may use it. */
   enabled?: boolean;
 } & EgressKind;
+
+export type EgressHealthState = "unknown" | "working" | "down";
+
+/** An outbound's last health check, which the service runs every 30 s. */
+export interface EgressHealth {
+  id: EgressId;
+  state: EgressHealthState;
+  latency_ms: number | null;
+  checked_at_ms: number | null;
+  error: string | null;
+  /** Its traffic goes to its backup now. */
+  using_fallback: boolean;
+}
 
 export type Protocol = "tcp" | "udp";
 export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
@@ -314,6 +339,8 @@ export interface ServiceStatus {
   xray: XrayStatus;
   routing: RoutingStatus;
   local_access: LocalAccessStatus;
+  /** Each outbound's last health check. */
+  egress_health?: EgressHealth[];
 }
 
 export type LocalAccessState = "idle" | "active" | "failed" | "unsupported";
@@ -385,6 +412,8 @@ export interface ClientView {
   over_limit: boolean;
   /** Its data allowance and how much of it is used, when it has one. */
   quota: QuotaUse | null;
+  /** Paused until then (ms), while the pause lasts. */
+  paused_until_ms?: number | null;
   group: string | null;
   egress: EgressId | null;
   effective_egress: EgressId;

@@ -17,8 +17,8 @@
         "title": "Captun",
         "width": 640,
         "height": 540,
-        "minWidth": 480,
-        "minHeight": 360,
+        "resizable": false,
+        "maximizable": false,
         "decorations": false,
         "shadow": true
       }

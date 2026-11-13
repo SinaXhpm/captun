@@ -55,6 +55,8 @@ pub enum Admission {
     /// The device used up its data allowance, which then cuts it off: no
     /// internet until the allowance starts over.
     OverQuota,
+    /// Paused for a while: no internet until the pause ends.
+    Paused,
     Blocked,
 }
 
@@ -172,6 +174,8 @@ pub struct PolicyEngine {
     /// Stations that used up their data allowance (runtime state too), with
     /// the speed they are slowed to; none means cut off.
     over_quota: HashMap<MacAddr, Option<u64>>,
+    /// Stations paused right now (their pause has not ended yet).
+    paused: HashSet<MacAddr>,
     /// How often each rule decided, one counter per entry of `config.rules`.
     hits: Arc<HitCounters>,
 }
@@ -244,6 +248,7 @@ impl PolicyEngine {
             quarantine: config.network.quarantine_new_clients,
             over_limit: HashSet::new(),
             over_quota: HashMap::new(),
+            paused: HashSet::new(),
             hits: Arc::new(HitCounters::new(config.rules.len())),
         }
     }
@@ -258,6 +263,12 @@ impl PolicyEngine {
     /// speed (kbit/s) it is slowed to, or none to cut it off.
     pub fn with_over_quota(mut self, over_quota: HashMap<MacAddr, Option<u64>>) -> Self {
         self.over_quota = over_quota;
+        self
+    }
+
+    /// Marks the stations paused right now.
+    pub fn with_paused(mut self, paused: HashSet<MacAddr>) -> Self {
+        self.paused = paused;
         self
     }
 
@@ -280,6 +291,7 @@ impl PolicyEngine {
     pub fn admission(&self, client: &MacAddr) -> Admission {
         match self.clients.get(client).map_or(ClientState::Pending, |c| c.state) {
             ClientState::Blocked => Admission::Blocked,
+            _ if self.paused.contains(client) => Admission::Paused,
             _ if self.over_limit.contains(client) => Admission::OverLimit,
             _ if self.over_quota.get(client).is_some_and(Option::is_none) => Admission::OverQuota,
             ClientState::Approved => Admission::Allowed,
@@ -522,6 +534,16 @@ mod tests {
         assert_eq!(e.rate_limit_for(&mac(9)), Some(RateLimit { down_kbps: Some(64), up_kbps: Some(64) }));
         // Nobody over: the limits as configured.
         assert_eq!(engine().rate_limit_for(&mac(1)).unwrap().down_kbps, Some(2000));
+    }
+
+    #[test]
+    fn a_paused_device_gets_nothing_until_unpaused_and_a_block_still_outranks_it() {
+        let e = engine().with_paused([mac(1), mac(3)].into_iter().collect());
+        assert_eq!(e.admission(&mac(1)), Admission::Paused);
+        assert_eq!(e.decide(&flow(1, None, 443, at("12:00"))).verdict, Verdict::Deny);
+        assert_eq!(e.admission(&mac(3)), Admission::Blocked, "a block outranks a pause");
+        assert_eq!(e.admission(&mac(2)), Admission::Allowed);
+        assert_eq!(engine().admission(&mac(1)), Admission::Allowed, "unpaused: as before");
     }
 
     #[test]

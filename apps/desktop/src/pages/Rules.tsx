@@ -27,7 +27,7 @@ import { api, errorMessage } from "../api";
 import { actionLabel, deviceName, egressLabel, egressName, usableEgresses } from "../configUtils";
 import { Empty, Pill, Switch, Toggle } from "../components/Form";
 import { ConfirmDialog, Modal } from "../components/Modal";
-import { formatAgo } from "../format";
+import { DAY_SHORT, daysLabel, formatAgo } from "../format";
 import { useInterval } from "../hooks";
 import { RULE_TEMPLATES, TEMPLATE_GROUPS, ruleFromTemplate, type RuleTemplate } from "../ruleTemplates";
 import { useClients, useLists, useServiceCore } from "../service";
@@ -52,19 +52,6 @@ import {
 } from "../types";
 import { checkDomains, checkLinks, checkRanges, opt, optList, tokens, validateClock, validateMac, validatePort, type Checked } from "../validation";
 
-const DAY_SHORT: Record<Weekday, string> = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
-
-/** "every day", "Mon–Fri", or "Mon, Wed, Sat". */
-function daysLabel(days: Weekday[] | undefined): string {
-  const picked = WEEKDAYS.filter((d) => days?.includes(d));
-  if (picked.length === 0 || picked.length === WEEKDAYS.length) return "every day";
-  const at = picked.map((d) => WEEKDAYS.indexOf(d));
-  const run = at.every((v, i) => i === 0 || v === (at[i - 1] ?? -2) + 1);
-  const first = picked[0];
-  const last = picked[picked.length - 1];
-  if (run && picked.length >= 3 && first && last) return `${DAY_SHORT[first]}–${DAY_SHORT[last]}`;
-  return picked.map((d) => DAY_SHORT[d]).join(", ");
-}
 
 const normalizeMac = (mac: string) => mac.trim().toLowerCase().replace(/-/g, ":");
 

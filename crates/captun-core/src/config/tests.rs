@@ -136,6 +136,7 @@ fn http_egress_needs_udp_policy() {
             via: None,
         },
         udp: UdpPolicy::Native,
+        fallback: None,
         enabled: true,
     });
     let errors = invalid(&config);
@@ -159,6 +160,7 @@ fn proxy_chain_cycle_is_reported() {
                 via: Some(via.into()),
             },
             udp: UdpPolicy::Native,
+            fallback: None,
             enabled: true,
         });
     }
@@ -173,6 +175,7 @@ fn turned_off_egresses_stay_listed_but_cannot_be_used() {
         name: Some("Ethernet".into()),
         kind: EgressKind::Direct { interface: Some("Ethernet".into()) },
         udp: UdpPolicy::Native,
+        fallback: None,
         enabled: false,
     });
     config.validate().unwrap();
@@ -234,6 +237,7 @@ fn vpn_links_are_checked_when_saved() {
             name: None,
             kind: EgressKind::Xray { link: Some(link.into()), config_file: None },
             udp: UdpPolicy::Native,
+            fallback: None,
             enabled: true,
         });
         config
@@ -294,4 +298,37 @@ quota = { mb = 10, every = "total" }
     let errors = invalid(&bad);
     assert!(errors.iter().any(|e| e.contains("between 1 MB")), "{errors:?}");
     assert!(errors.iter().any(|e| e.contains("used up must be greater than 0")), "{errors:?}");
+}
+
+#[test]
+fn a_backup_outbound_must_be_another_one_that_is_on() {
+    let mut c = Config::default();
+    c.egresses.push(EgressConfig {
+        id: "vpn".into(),
+        name: None,
+        kind: EgressKind::Socks5 { server: "127.0.0.1:1080".parse().unwrap(), username: None, password: None, via: None },
+        udp: UdpPolicy::Native,
+        fallback: Some("direct".into()),
+        enabled: true,
+    });
+    c.validate().unwrap();
+    assert_eq!(Config::from_toml(&c.to_toml().unwrap()).unwrap(), c, "kept through a save");
+
+    c.egresses[1].fallback = Some("vpn".into());
+    assert!(invalid(&c).iter().any(|e| e.contains("its own backup")));
+    c.egresses[1].fallback = Some("nowhere".into());
+    assert!(invalid(&c).iter().any(|e| e.contains("backup") && e.contains("does not exist")));
+    c.egresses[1].fallback = Some("direct".into());
+    c.egresses[0].enabled = false;
+    c.network.default_egress = "vpn".into();
+    assert!(invalid(&c).iter().any(|e| e.contains("backup") && e.contains("turned off")));
+}
+
+#[test]
+fn a_pause_is_kept_with_the_device() {
+    let mut c = Config::default();
+    let mac = MacAddr::new([2, 0, 0, 0, 0, 9]);
+    c.client_mut(mac).paused_until_ms = Some(1_800_000_000_000);
+    let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(back.client(&mac).unwrap().paused_until_ms, Some(1_800_000_000_000));
 }

@@ -55,6 +55,11 @@ pub struct EgressConfig {
     pub kind: EgressKind,
     #[serde(default, skip_serializing_if = "UdpPolicy::is_native")]
     pub udp: UdpPolicy,
+    /// Where this egress's traffic goes while it stops working (its health
+    /// checks fail), instead of being cut off; it comes back once this one
+    /// works again. One step only: the backup's own backup is not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<EgressId>,
     /// A turned-off egress stays listed, but nothing may route through it.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub enabled: bool,

@@ -8,6 +8,7 @@
 mod about;
 mod commands;
 mod error;
+mod export;
 mod launch;
 mod paths;
 mod settings;
@@ -19,6 +20,7 @@ use tauri::Manager;
 
 fn main() {
     let result = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(state::AppState::new())
         .setup(|app| {
             #[cfg(windows)]
@@ -69,6 +71,8 @@ fn main() {
             commands::get_usage,
             commands::reset_quota,
             commands::add_quota,
+            export::save_export,
+            export::show_export,
         ])
         .run(tauri::generate_context!());
 

@@ -512,6 +512,7 @@ mod tests {
             name: None,
             kind: EgressKind::Xray { link: Some(link.into()), config_file: None },
             udp: Default::default(),
+            fallback: None,
             enabled: true,
         }
     }

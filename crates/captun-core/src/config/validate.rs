@@ -229,6 +229,16 @@ impl Config {
         }
 
         for egress in &self.egresses {
+            let Some(fallback) = &egress.fallback else { continue };
+            let who = format!("outbound {:?}", egress.display_name());
+            if fallback == &egress.id {
+                errors.push(format!("{who} cannot be its own backup"));
+            } else if let Some(why) = self.unusable_egress(fallback) {
+                errors.push(format!("{who} has the backup {:?}, which {why}", fallback.as_str()));
+            }
+        }
+
+        for egress in &self.egresses {
             let mut chain = HashSet::from([&egress.id]);
             let mut next = egress.kind.via();
             while let Some(hop) = next {
@@ -442,6 +452,7 @@ mod tests {
             name: None,
             kind: EgressKind::Xray { link: None, config_file: Some(PathBuf::from(path)) },
             udp: UdpPolicy::Native,
+            fallback: None,
             enabled: true,
         });
         config

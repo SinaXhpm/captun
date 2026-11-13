@@ -296,14 +296,16 @@ pub(crate) async fn set_reverse_tether(
 }
 
 /// Data use over time: what was used between each two neighbouring `bounds`
-/// (ms since the epoch), by one device or all, and by each device.
+/// (ms since the epoch), by one device or all, and by each device (also in
+/// each stretch with `by_device`, for an export).
 #[tauri::command]
 pub(crate) async fn get_usage(
     state: State<'_, AppState>,
     bounds: Vec<u64>,
     device: Option<MacAddr>,
+    by_device: Option<bool>,
 ) -> CommandResult<captun_ipc::UsageReport> {
-    match state.call(Request::GetUsage { bounds, device }).await? {
+    match state.call(Request::GetUsage { bounds, device, by_device: by_device.unwrap_or(false) }).await? {
         Response::Usage(report) => Ok(report),
         other => Err(CommandError::unexpected(&other)),
     }

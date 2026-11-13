@@ -1,9 +1,13 @@
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, CircleAlert } from "lucide-react";
+import { BarChart3, CircleAlert, Download } from "lucide-react";
 import { api, errorMessage } from "../api";
 import { deviceName } from "../configUtils";
 import { Card, EmptyState } from "../components/Form";
-import { describeUse } from "../components/QuotaFields";
+import { describeUse } from "../components/Limits";
+import { MenuButton } from "../components/Menu";
+import { useToast } from "../components/Toast";
+import { csvText } from "../csv";
+import { loadMakers, makerOf } from "../devices";
 import { formatBytes } from "../format";
 import { useNav } from "../nav";
 import { useClients, useServiceCore } from "../service";
@@ -89,6 +93,42 @@ const HOUR = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-di
 const DAY = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" });
 const DAY_SHORT = new Intl.DateTimeFormat(undefined, { day: "numeric" });
 
+/** Megabytes as in the app (1 MB = 1,048,576 bytes), to two places, for a spreadsheet. */
+function mb(bytes: number): number {
+  return Math.round((bytes / 1_048_576) * 100) / 100;
+}
+
+/** "2026-11-13", or "2026-11-13 14:00" for an hour: plain for a spreadsheet to read as a date. */
+function stamp(ms: number, hourly: boolean): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hourly ? `${dateValue(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}` : dateValue(d);
+}
+
+/** What each device used over the span, the most first, with every device together last. */
+function totalsCsv(report: UsageReport, name: (mac: MacAddr) => string): string {
+  const header = ["Device", "Hardware address", "Maker", "Downloaded (MB)", "Uploaded (MB)", "Together (MB)"];
+  const rows = report.devices.map((d) => [name(d.mac), d.mac, makerOf(d.mac) ?? "", mb(d.down), mb(d.up), mb(d.down + d.up)]);
+  const down = report.devices.reduce((sum, d) => sum + d.down, 0);
+  const up = report.devices.reduce((sum, d) => sum + d.up, 0);
+  return csvText([header, ...rows, ["All devices", "", "", mb(down), mb(up), mb(down + up)]]);
+}
+
+/** What each device used in each hour or day; stretches a device used nothing in are left out. */
+function stretchesCsv(span: Span, report: UsageReport, name: (mac: MacAddr) => string): string {
+  const header = [span.hourly ? "Hour" : "Day", "Device", "Hardware address", "Downloaded (MB)", "Uploaded (MB)", "Together (MB)"];
+  const series = [...(report.series ?? [])].sort((a, b) => name(a.mac).localeCompare(name(b.mac)));
+  const rows: (string | number)[][] = [];
+  for (let i = 0; i < span.bounds.length - 1; i++) {
+    for (const s of series) {
+      const b = s.buckets[i];
+      if (!b || b.down + b.up === 0) continue;
+      rows.push([stamp(span.bounds[i]!, span.hourly), name(s.mac), s.mac, mb(b.down), mb(b.up), mb(b.down + b.up)]);
+    }
+  }
+  return csvText([header, ...rows]);
+}
+
 function stretchName(span: Span, i: number): string {
   const start = span.bounds[i] ?? 0;
   if (!span.hourly) return DAY.format(start);
@@ -112,6 +152,7 @@ export function Usage() {
   const [report, setReport] = useState<UsageReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [table, setTable] = useState(false);
+  const toast = useToast();
   // The day changes at midnight: the spans are worked out again then.
   const [day, setDay] = useState(() => dateValue(new Date()));
 
@@ -154,6 +195,25 @@ export function Usage() {
       </EmptyState>
     );
   }
+
+  /** Saves the span shown (and the device picked) to Downloads as a CSV file. */
+  const exportCsv = async (kind: "totals" | "stretches") => {
+    if (!span) return;
+    try {
+      const [fresh] = await Promise.all([api.getUsage(span.bounds, device === "" ? null : device, kind === "stretches"), loadMakers()]);
+      const text = kind === "totals" ? totalsCsv(fresh, name) : stretchesCsv(span, fresh, name);
+      const first = dateValue(new Date(span.bounds[0]!));
+      const last = dateValue(new Date(span.bounds[span.bounds.length - 1]! - 1));
+      const days = first === last ? first : `${first} to ${last}`;
+      const who = device === "" ? "" : ` ${device.replace(/:/g, "")}`;
+      const what = kind === "totals" ? "per device" : span.hourly ? "per hour" : "per day";
+      const path = await api.saveExport(`Captun usage${who} ${days} ${what}`, text);
+      const file = path.split(/[\\/]/).pop() ?? path;
+      toast.success("Saved in Downloads", file, { label: "Show in folder", run: () => void api.showExport().catch(() => undefined) });
+    } catch (e) {
+      toast.error("Could not export the data use", errorMessage(e));
+    }
+  };
 
   const totals = report?.buckets.reduce((sum, b) => ({ down: sum.down + b.down, up: sum.up + b.up }), { down: 0, up: 0 }) ?? { down: 0, up: 0 };
   const deviceChoices = [...clients].sort((a, b) => deviceName(a).localeCompare(deviceName(b)));
@@ -215,9 +275,22 @@ export function Usage() {
       <Card
         title={span?.hourly ? "Use per hour" : "Use per day"}
         actions={
-          <button className="link-button" onClick={() => setTable((t) => !t)} aria-pressed={table}>
-            {table ? "Show chart" : "Show as table"}
-          </button>
+          <>
+            <button className="link-button" onClick={() => setTable((t) => !t)} aria-pressed={table}>
+              {table ? "Show chart" : "Show as table"}
+            </button>
+            {span && (
+              <MenuButton
+                icon={Download}
+                label="Save as a spreadsheet (CSV)"
+                title="Save what is shown as a CSV file, for Excel or other spreadsheets"
+                items={[
+                  { label: "Totals per device", onPick: () => void exportCsv("totals") },
+                  { label: span.hourly ? "Each hour, per device" : "Each day, per device", onPick: () => void exportCsv("stretches") },
+                ]}
+              />
+            )}
+          </>
         }
       >
         {span && report && report.buckets.length === span.bounds.length - 1 ? (

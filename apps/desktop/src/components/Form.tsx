@@ -65,8 +65,23 @@ export function Card({ title, actions, children }: { title?: ReactNode; actions?
   );
 }
 
-export function Pill({ tone, children }: { tone: "ok" | "warn" | "danger" | "muted" | "accent"; children: ReactNode }) {
-  return <span className={`pill pill-${tone}`}>{children}</span>;
+/** A short status word in a coloured pill. Words are capitalised unless `plain` (for "38 ms"). */
+export function Pill({
+  tone,
+  title,
+  plain,
+  children,
+}: {
+  tone: "ok" | "warn" | "danger" | "muted" | "accent";
+  title?: string;
+  plain?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <span className={plain ? `pill pill-${tone} pill-plain` : `pill pill-${tone}`} title={title}>
+      {children}
+    </span>
+  );
 }
 
 export function Empty({ children }: { children: ReactNode }) {

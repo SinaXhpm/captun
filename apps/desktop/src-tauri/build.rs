@@ -33,6 +33,8 @@ const COMMANDS: &[&str] = &[
     "get_usage",
     "reset_quota",
     "add_quota",
+    "save_export",
+    "show_export",
 ];
 
 fn main() {
@@ -64,7 +66,8 @@ fn check_commands_are_granted() {
     };
     let registered: BTreeSet<&str> = main[start..start + len]
         .split(|c: char| c == ',' || c.is_whitespace())
-        .filter_map(|word| word.strip_prefix("commands::"))
+        // The commands of the modules that hold them.
+        .filter_map(|word| word.strip_prefix("commands::").or_else(|| word.strip_prefix("export::")))
         .collect();
 
     let capabilities = read("capabilities/default.json");

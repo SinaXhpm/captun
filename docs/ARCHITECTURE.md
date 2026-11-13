@@ -113,7 +113,7 @@ inspection.
 | `captun-ipc` | Protocol types, framing, transport, token handling and the client used by the GUI. |
 | `captun-tls` | HTTPS inspection certificates (see [HTTPS inspection](#https-inspection)): this install's own CA, its key kept where only the service can use it (a non-exportable CNG machine key on Windows, a root-only key file on Linux and macOS), site certificates made on demand and cached (also a rustls `ResolvesServerCert`), and what devices install (PEM, DER, fingerprint, iOS profile). Nothing uses it yet. |
 | `captun-daemon` | Wires everything together: the hub state, the monitor loop, DNS lifecycle, request handling, and log forwarding to the GUI. |
-| `apps/desktop` | Tauri 2 + React GUI with its own title bar, in one dark theme taken from the logo, a captain's bridge at night (a deep navy sea, brass for the helm and the accent, sailcloth-cream text, a serif for headings, the faint lines of a sea chart behind the pages): Home, kept simple (one big start button in the logo's style, what to join, a Wi-Fi/USB switch, and one line saying how many devices are connected and how many wait to be allowed, which opens Devices), Devices, Outbound, and Rules, DNS and Settings under More. The logo opens About: the version, a link to github.com/SinaXhpm/captun (only that page and its releases can be opened from the GUI), and an update check against that repository's latest GitHub release. The logo, the "network helm" (a ship's wheel drawn as a network: the hub is this computer, the spokes are links, the handles are devices), lives as SVG in `apps/desktop/src-tauri/icons/source/`, written by its `generate.mjs` (brass on a night-sea tile): a detailed master for 96 px and up, and hand-tuned drawings for 16–64 px that make up the small sizes of the Windows `.ico` and the title-bar logo. `npx tauri icon` builds the other platforms' icons from the rendered master. On Home the big button is a brass ship's wheel: while sharing turns on or off it gathers speed and turns once every 3 s, even when the system asks for reduced motion, as it is what says the app is at work; while sharing runs it keeps a calm turn (14 s) and its handles are lit. It stops when the window is hidden, and apart from that busy turn every animation is off when the system asks for reduced motion. |
+| `apps/desktop` | Tauri 2 + React GUI with its own title bar, in one dark theme taken from the logo, a captain's bridge at night (a deep navy sea, brass for the helm and the accent, sailcloth-cream text, the Inter font shipped with the app, the faint lines of a sea chart behind the pages), in one fixed 640x540 window that cannot be resized: Home, made to fit it and never scrolling (the big wheel at the top, a Wi-Fi/USB switch, one line saying how many devices are connected and how many wait to be allowed, and two cards with the Wi-Fi name and password and the way devices go out), Devices, Usage, Outbound, and Rules, DNS and Settings under More. Notices about the connection float over the top of the page and can be closed. Devices show an icon for their kind and their maker, can be paused or given internet hours; outbounds show whether they work and can have a backup; Usage saves CSV files; Home has a QR code to join the Wi-Fi; desktop notifications tell of new devices, allowances and the week's use. Speed limits are typed and shown in KB/s (1 KB/s = 1,000 bytes a second = 8 kbit/s, exactly what the settings keep), with the same in MB/s beside the box; device and group dialogs put each setting on one line in two columns. The logo opens About: the version, links to captun.sinaxhpm.com and github.com/SinaXhpm/captun (only those pages and the repository's releases can be opened from the GUI), and an update check against that repository's latest GitHub release. The logo, the "network helm" (a ship's wheel drawn as a network: the hub is this computer, the spokes are links, the handles are devices), lives as SVG in `apps/desktop/src-tauri/icons/source/`, written by its `generate.mjs` (brass on a night-sea tile): a detailed master for 96 px and up, and hand-tuned drawings for 16–64 px that make up the small sizes of the Windows `.ico` and the title-bar logo. `npx tauri icon` builds the other platforms' icons from the rendered master. On Home the big button is a ship's wheel of dark brown wood: while sharing turns on or off it brightens to polished brass, gathers speed and turns once every 3 s; while sharing runs it takes on a touch of sea green and keeps a slow turn (18 s) that never stops. Both turns run even when the system asks for reduced motion (they say the app is at work, and that it is sharing); the wheel stops when the window is hidden, and every other animation is off under reduced motion. |
 
 ## Security principles
 
@@ -121,6 +121,9 @@ inspection.
   sidecar is down, becomes `Unavailable` and refuses traffic instead of falling
   back to the default route (the per-device kill switch). Inside the sidecar,
   anything that matches no egress goes to a blackhole, never out directly.
+  The one way around is a backup the user picked for that outbound
+  (`EgressConfig::fallback`, see *Outbound health and backups*): nothing ever
+  falls back to the default route on its own.
 - **Secrets stay out of argv and logs.** The `Secret` type is zeroized and
   redacted in `Debug`. The Linux hotspot passphrase goes into a root-only
   NetworkManager keyfile, never onto a command line.
@@ -397,6 +400,67 @@ its connections. `ResetQuota` starts the current period over and
 while traffic goes through the engine (`transparent_routing`), and they go by
 the device's hardware address: a phone that makes up a new one gets a new
 allowance (a sign-in page with accounts closes that gap).
+
+### Outbound health and backups
+
+Every 30 s (the first 5 s after the service starts) `egress_health.rs` opens
+one TCP connection to `cloudflare.com:443` through every outbound that is on
+(`block` ones aside), all at once, 8 s at most each, and keeps the time it
+took or the error. Two failed checks in a row make an outbound **down**; one
+that works makes it work again. `ServiceStatus::egress_health` carries each
+outbound's state (not checked yet, working, down), its last time and error,
+and whether its traffic goes out its backup, for the Outbound page.
+
+An outbound may name another as its **backup** (`fallback`, one step only:
+a backup's own backup is not followed). It must be another outbound that is
+on (`Config::validate`), and the app does not let a backup be turned off or
+deleted while it is one. While an outbound is down and its backup is not,
+`Hub::egress_in_use` answers the backup for it, so new connections and DNS
+lookups (`engine_glue`'s `outbound_for`, `dns.rs`) go out the backup; when
+either flips, open connections are checked again (`recheck_all`) and move
+across. Without a backup nothing changes: a down outbound keeps its devices
+on it, and the kill switch keeps them from going out any other way.
+
+### Pausing a device and internet hours
+
+A device can be paused until a moment (`ClientProfile::paused_until_ms`,
+milliseconds since 1970): the app offers 15 minutes, an hour, or until 7:00.
+The service holds paused devices in `Hub::paused_now` and the policy takes
+them (`PolicyEngine::with_paused`): admission becomes `Paused` (below a
+block, above an allowance used up), and its open connections end. The
+service looks every 5 s (`Hub::check_pauses`), so a pause ends by itself at
+most about 5 s late, with nothing to undo; Resume clears it at once.
+
+**Internet hours** are an ordinary deny rule the device dialog keeps: named
+"Internet hours: <device>", for that device alone, with a schedule from the
+end of its hours to their start (every day), put first among the rules so
+nothing below lets the device through. Two equal times (all day) are
+refused. It stays visible, and editable, on the Rules page.
+
+### What the app adds on its own
+
+- **Desktop notifications** (`apps/desktop/src/alerts.ts`, through
+  `tauri-plugin-notification`) while the app runs: a new device joins or
+  waits to be allowed (the first list after the app starts only sets what is
+  known, so nothing is announced twice), a device reaches 80% of its data
+  allowance or uses it up (told once a period, remembered per device and
+  period), and last week's use once a week. Each can be switched off in
+  Settings; the choices are kept on this computer.
+- **Makers and kinds of devices** (`devices.ts`): the maker from the first
+  half of the hardware address, looked up in a table made from the IEEE's
+  public MA-L list (`src/data/oui.ts`, about 40,000 prefixes, loaded the first
+  time the Devices page opens), none for a private (made-up) address; the
+  kind (phone, tablet, computer, TV, console, watch, printer, network device,
+  gadget) from the device's name, else its maker, shown as its icon.
+- **A Wi-Fi QR code** on Home: the standard `WIFI:T:WPA;S:…;P:…;;` text (with
+  \ ; , : and " escaped), encoded as UTF-8 so names and passwords in any
+  script scan right, which phone cameras open to join.
+- **CSV export** of the Usage page: what each device used over the period
+  shown, or each hour or day per device (`GetUsage` with `by_device`), in
+  MB of 1,048,576 bytes, saved as a new file in the Downloads folder
+  (`export.rs`: an ASCII file name, never overwriting a file, at most 64 MB)
+  and shown in the file manager on request. Text that starts like a formula
+  (= + - @) gets a ' in front, as device names come from the devices.
 
 ### Holding the line
 

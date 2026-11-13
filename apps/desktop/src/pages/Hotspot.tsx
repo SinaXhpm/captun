@@ -188,7 +188,9 @@ export function useHotspot(support: HotspotSupport | null): ShareMode {
     action: { label: failure ? "Try again" : "Start", hint: ADMIN_PROMPT.before, run: () => void start() },
     status: failure ? "The hotspot is off" : `Ready to share as “${saved.ssid}”`,
     detail: failure ? (
-      <span className="hero-problem">{failure}</span>
+      <span className="hero-problem" title={failure}>
+        {failure}
+      </span>
     ) : support?.notice ? (
       <span className="hero-note">
         <Info size={13} aria-hidden="true" /> {support.notice}

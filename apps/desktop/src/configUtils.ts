@@ -76,6 +76,7 @@ export function egressReferences(config: Config, id: string): string[] {
     if (e.id === id) continue;
     if ((e.type === "socks5" || e.type === "http") && e.via === id) refs.push(`Outbound "${egressName(e)}" (reaches its proxy through it)`);
     if (typeof e.udp === "object" && e.udp.via === id) refs.push(`Outbound "${egressName(e)}" (sends UDP through it)`);
+    if (e.fallback === id) refs.push(`Outbound "${egressName(e)}" (its backup)`);
   }
   return refs;
 }

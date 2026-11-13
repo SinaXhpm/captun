@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { CircleAlert, CircleCheck, CircleX, Copy, Eye, EyeOff, Globe, Info, RefreshCw, Settings2, Wifi } from "lucide-react";
+import { CircleAlert, CircleCheck, CircleX, Copy, Eye, EyeOff, Globe, Info, QrCode, RefreshCw, Settings2, Wifi } from "lucide-react";
+import { WifiQrDialog } from "./WifiQr";
 import { useNav } from "../nav";
 import { egressLabel, egressName, usableEgresses } from "../configUtils";
 import { generatePassphrase } from "../passphrase";
@@ -35,6 +36,7 @@ function WifiQuick({ config, on, onMore }: { config: Config; on: boolean; onMore
   const [ssid, setSsid] = useState(config.hotspot.ssid);
   const [pass, setPass] = useState(savedPass);
   const [reveal, setReveal] = useState(false);
+  const [qr, setQr] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const ssidError = validateSsid(ssid);
@@ -99,9 +101,14 @@ function WifiQuick({ config, on, onMore }: { config: Config; on: boolean; onMore
               {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
             </button>
             {pass !== "" && !dirty ? (
-              <button type="button" className="icon-button" aria-label="Copy password" title="Copy" onClick={() => void copy()}>
-                <Copy size={14} />
-              </button>
+              <>
+                <button type="button" className="icon-button" aria-label="Copy password" title="Copy" onClick={() => void copy()}>
+                  <Copy size={14} />
+                </button>
+                <button type="button" className="icon-button" aria-label="Show a QR code to join" title="QR code to join" onClick={() => setQr(true)}>
+                  <QrCode size={14} />
+                </button>
+              </>
             ) : (
               <button
                 type="button"
@@ -119,6 +126,7 @@ function WifiQuick({ config, on, onMore }: { config: Config; on: boolean; onMore
           </div>
         </Field>
       </div>
+      {qr && <WifiQrDialog ssid={config.hotspot.ssid} password={savedPass} onClose={() => setQr(false)} />}
     </Card>
   );
 }

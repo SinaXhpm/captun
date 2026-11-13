@@ -3,15 +3,22 @@ import { CircleAlert, CircleCheck, X } from "lucide-react";
 
 type ToastKind = "success" | "error";
 
+/** A button on a toast, for the one thing to do next. */
+export interface ToastAction {
+  label: string;
+  run: () => void;
+}
+
 interface Toast {
   id: number;
   kind: ToastKind;
   title: string;
   message?: string;
+  action?: ToastAction;
 }
 
 interface ToastApi {
-  success(title: string, message?: string): void;
+  success(title: string, message?: string, action?: ToastAction): void;
   error(title: string, message?: string): void;
 }
 
@@ -19,6 +26,8 @@ const ToastContext = createContext<ToastApi | null>(null);
 
 // Errors stay long enough to read multi-line validation output.
 const DURATION: Record<ToastKind, number> = { success: 3500, error: 15000 };
+/** A toast with a button stays long enough to reach for it. */
+const WITH_ACTION = 10_000;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -29,17 +38,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const push = useCallback(
-    (kind: ToastKind, title: string, message?: string) => {
+    (kind: ToastKind, title: string, message?: string, action?: ToastAction) => {
       const id = nextId.current++;
-      setToasts((list) => [...list.slice(-4), { id, kind, title, message }]);
-      window.setTimeout(() => dismiss(id), DURATION[kind]);
+      setToasts((list) => [...list.slice(-4), { id, kind, title, message, action }]);
+      window.setTimeout(() => dismiss(id), action ? Math.max(WITH_ACTION, DURATION[kind]) : DURATION[kind]);
     },
     [dismiss],
   );
 
   const api = useMemo<ToastApi>(
     () => ({
-      success: (title, message) => push("success", title, message),
+      success: (title, message, action) => push("success", title, message, action),
       error: (title, message) => push("error", title, message),
     }),
     [push],
@@ -55,6 +64,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <div className="toast-body">
               <strong>{t.title}</strong>
               {t.message && <pre className="toast-message">{t.message}</pre>}
+              {t.action && (
+                <button
+                  className="link-button toast-action"
+                  onClick={() => {
+                    dismiss(t.id);
+                    t.action?.run();
+                  }}
+                >
+                  {t.action.label}
+                </button>
+              )}
             </div>
             <button className="icon-button" aria-label="Dismiss notification" onClick={() => dismiss(t.id)}>
               <X size={14} />

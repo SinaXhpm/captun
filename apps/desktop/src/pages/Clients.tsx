@@ -1,17 +1,20 @@
 import { useMemo, useState } from "react";
-import { Ban, Check, Laptop, Pencil, Search, Trash2, Users } from "lucide-react";
+import { Ban, Check, Pause, Pencil, Play, Search, Trash2, Users } from "lucide-react";
 import { api } from "../api";
 import { deviceAddress, deviceName, egressLabel, egressName, profileFor, usableEgresses } from "../configUtils";
 import { AddressChip } from "../components/AddressChip";
-import { QuotaFields, describeQuota, describeUse, formToQuota, quotaToForm } from "../components/QuotaFields";
-import { Empty, EmptyState, Field, Pill, Toggle } from "../components/Form";
+import { QuotaRows, SpeedRows, describeAmount, describeQuota, describeUse, formToQuota, formToSpeed, quotaToForm, speedToForm } from "../components/Limits";
+import { Empty, EmptyState, Pill, Toggle } from "../components/Form";
+import { Row, Rows, Section } from "../components/Rows";
 import { ConfirmDialog, Modal } from "../components/Modal";
-import { formatAgo, formatBytes, formatKbps, formatRate } from "../format";
+import { daysLabel, formatAgo, formatBytes, formatKbps, formatRate } from "../format";
 import { useNav } from "../nav";
 import { useClients, useDeviceTraffic, useServiceCore, useServiceStatus } from "../service";
-import type { ClientProfile, ClientState, ClientView, Config, MacAddr, TrafficStats } from "../types";
+import { MenuButton } from "../components/Menu";
+import { KIND_ICON, KIND_LABEL, kindOf, makerOf, useMakers } from "../devices";
+import type { ClientProfile, ClientState, ClientView, Config, MacAddr, RuleConfig, TrafficStats } from "../types";
 import { openSettingsAt } from "./Settings";
-import { opt, optNumber } from "../validation";
+import { opt } from "../validation";
 
 type Filter = "all" | "online" | "pending" | "blocked";
 
@@ -27,6 +30,8 @@ export function Clients() {
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
   const [editing, setEditing] = useState<ClientView | null>(null);
+  // Makers' names come from a table loaded the first time this page opens.
+  useMakers();
   const [forgetting, setForgetting] = useState<ClientView | null>(null);
 
   const visible = useMemo(() => {
@@ -55,6 +60,12 @@ export function Clients() {
     );
   }
   if (!config) return <Empty>Loading…</Empty>;
+
+  const pause = (c: ClientView, until: number | null) =>
+    void saveClient(
+      { ...profileFor(config, c), paused_until_ms: until ?? undefined },
+      until ? `${deviceName(c)} is paused ${untilWords(until)}` : `${deviceName(c)} has internet again`,
+    );
 
   const setState = (c: ClientView, state: ClientState) =>
     void saveClient({ ...profileFor(config, c), state }, state === "approved" ? `${deviceName(c)} allowed` : `${deviceName(c)} blocked`);
@@ -89,11 +100,15 @@ export function Clients() {
         <ul className="device-list">
           {visible.map((c) => {
             const address = c.online ? deviceAddress(c) : undefined;
-            const detail = c.online ? `via ${egressLabel(config, c.effective_egress)}` : `seen ${formatAgo(c.last_seen_ms)}`;
+            const maker = makerOf(c.mac);
+            const kind = kindOf(c, maker);
+            const Icon = KIND_ICON[kind];
+            const paused = c.paused_until_ms != null && c.paused_until_ms > Date.now() ? c.paused_until_ms : null;
+            const detail = `${maker ? `${maker} · ` : ""}${c.online ? `via ${egressLabel(config, c.effective_egress)}` : `seen ${formatAgo(c.last_seen_ms)}`}`;
             return (
               <li key={c.mac} className={c.online ? "device" : "device device-offline"}>
-                <span className={c.online ? "device-icon device-icon-on" : "device-icon"} aria-hidden="true">
-                  <Laptop size={16} />
+                <span className={c.online ? "device-icon device-icon-on" : "device-icon"} title={`${KIND_LABEL[kind]}${maker ? ` by ${maker}` : ""}`}>
+                  <Icon size={16} aria-hidden="true" />
                 </span>
                 <div className="device-body">
                   <div className="cell-main">
@@ -119,6 +134,11 @@ export function Clients() {
                       </span>
                     )}
                     {c.inspect_tls && c.tls_consented && <span className="tag tag-warn">HTTPS inspected</span>}
+                    {paused && (
+                      <span className="tag tag-warn" title="No internet until then; it comes back by itself.">
+                        paused {untilWords(paused)}
+                      </span>
+                    )}
                   </div>
                   <div className="cell-sub">
                     {address && (
@@ -141,6 +161,13 @@ export function Clients() {
                     <button className="button" onClick={() => setState(c, "approved")}>
                       Unblock
                     </button>
+                  )}
+                  {paused && c.state !== "blocked" ? (
+                    <button className="icon-button" aria-label={`Resume ${deviceName(c)}`} title="Give internet back now" onClick={() => pause(c, null)}>
+                      <Play size={14} />
+                    </button>
+                  ) : (
+                    c.state === "approved" && <PauseMenu name={deviceName(c)} onPause={(until) => pause(c, until)} />
                   )}
                   {c.state !== "blocked" && (
                     <button className="icon-button" aria-label={`Block ${deviceName(c)}`} title="Block" onClick={() => setState(c, "blocked")}>
@@ -183,6 +210,38 @@ export function Clients() {
   );
 }
 
+/** "until 15:30", "until 7:00 tomorrow": when a pause ends, in few words. */
+function untilWords(until: number): string {
+  const end = new Date(until);
+  const time = end.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const today = new Date();
+  const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+  if (end.toDateString() === today.toDateString()) return `until ${time}`;
+  if (end.toDateString() === tomorrow.toDateString()) return `until ${time} tomorrow`;
+  return `until ${end.toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}`;
+}
+
+/** Pausing a device's internet for a while: a small menu of how long. */
+function PauseMenu({ name, onPause }: { name: string; onPause: (until: number) => void }) {
+  // The times are worked out at the pick, not when the list was drawn.
+  const morning = () => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate() + (now.getHours() >= 7 ? 1 : 0), 7).getTime();
+  };
+  return (
+    <MenuButton
+      icon={Pause}
+      label={`Pause ${name}`}
+      title="Pause its internet"
+      items={[
+        { label: "For 15 minutes", onPick: () => onPause(Date.now() + 15 * 60_000) },
+        { label: "For 1 hour", onPick: () => onPause(Date.now() + 60 * 60_000) },
+        { label: new Date().getHours() >= 7 ? "Until 7:00 tomorrow" : "Until 7:00", onPick: () => onPause(morning()) },
+      ]}
+    />
+  );
+}
+
 /**
  * A device's speeds right now. It redraws by itself every second as they
  * come; the list around it does not. `listed` is what the device list said,
@@ -215,9 +274,10 @@ function DataUsed({ mac, listed }: { mac: MacAddr; listed: TrafficStats }) {
 function AllowanceNow({ mac }: { mac: MacAddr }) {
   const { run } = useServiceCore();
   const use = useClients().find((c) => c.mac === mac)?.quota;
-  if (!use) return <>—</>;
+  if (!use) return null;
   return (
-    <span className="allowance">
+    <div className="allowance">
+      <span className="allowance-label">This period</span>
       <span className={use.over ? "allowance-text allowance-over" : "allowance-text"}>{describeUse(use)}</span>
       <span className="allowance-actions">
         <button className="link-button" onClick={() => void run(() => api.addQuota(mac, 1024), "Could not give more", "1 GB more for now")}>
@@ -227,7 +287,7 @@ function AllowanceNow({ mac }: { mac: MacAddr }) {
           Start over
         </button>
       </span>
-    </span>
+    </div>
   );
 }
 
@@ -266,16 +326,54 @@ function ThisComputer() {
   );
 }
 
+/** Every half hour of a day, "00:00" to "23:30". */
+const HALF_HOURS = Array.from({ length: 48 }, (_, i) => `${String(Math.floor(i / 2)).padStart(2, "0")}:${i % 2 ? "30" : "00"}`);
+
+/**
+ * A time of day as a short list of half hours, 24-hour as the service keeps
+ * it: the same width in every language, where a time box with AM/PM is not.
+ * A time set elsewhere (say 22:15, in Rules) stays listed.
+ */
+function ClockSelect({ value, onChange, label }: { value: string; onChange: (v: string) => void; label: string }) {
+  return (
+    <select className="input-time" value={value} onChange={(e) => onChange(e.target.value)} aria-label={label}>
+      {!HALF_HOURS.includes(value) && <option value={value}>{value}</option>}
+      {HALF_HOURS.map((t) => (
+        <option key={t} value={t}>
+          {t}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/** The rule a device's dialog keeps for its internet hours: by its name and its one device. */
+function hoursRuleIndex(config: Config, mac: MacAddr): number {
+  return (config.rule ?? []).findIndex(
+    (r) => r.name?.startsWith("Internet hours") && r.clients?.length === 1 && r.clients[0] === mac && r.action === "deny" && !!r.schedule,
+  );
+}
+
 function ClientEditor({ view, config, onClose }: { view: ClientView; config: Config; onClose: () => void }) {
-  const { saveClient } = useServiceCore();
+  const { saveClient, saveConfig } = useServiceCore();
   const base = profileFor(config, view);
+  // Internet hours: a rule that denies the device outside them, at the top of
+  // the rules so nothing below lets it through.
+  const hoursRule = config.rule?.[hoursRuleIndex(config, view.mac)];
+  const hoursWere = { on: !!hoursRule?.enabled, from: hoursRule?.schedule?.end ?? "07:00", to: hoursRule?.schedule?.start ?? "22:00" };
+  const [hoursOn, setHoursOn] = useState(hoursWere.on);
+  const [hoursFrom, setHoursFrom] = useState(hoursWere.from);
+  const [hoursTo, setHoursTo] = useState(hoursWere.to);
+  const hoursChanged = hoursOn !== hoursWere.on || (hoursOn && (hoursFrom !== hoursWere.from || hoursTo !== hoursWere.to));
+  // Days set for it in Rules are kept: the dialog changes only the times.
+  const hoursDays = hoursRule?.schedule?.days?.length ? hoursRule.schedule.days : undefined;
+  const hoursError = hoursOn && hoursFrom === hoursTo ? "Pick two different times." : null;
   const [alias, setAlias] = useState(base.alias ?? "");
   const [group, setGroup] = useState(base.group ?? "");
   const [egress, setEgress] = useState(base.egress ?? "");
   const [dns, setDns] = useState(base.dns_upstream ?? "");
+  const [speedForm, setSpeedForm] = useState(() => speedToForm(base.limit));
   const [quotaForm, setQuotaForm] = useState(() => quotaToForm(base.quota));
-  const [down, setDown] = useState(base.limit?.down_kbps?.toString() ?? "");
-  const [up, setUp] = useState(base.limit?.up_kbps?.toString() ?? "");
   const [inspect, setInspect] = useState(base.inspect_tls);
   const [saving, setSaving] = useState(false);
 
@@ -283,11 +381,9 @@ function ClientEditor({ view, config, onClose }: { view: ClientView; config: Con
   const inheritedEgress = groupConfig?.egress ?? config.network.default_egress;
   const inheritedDns = groupConfig?.dns_upstream ?? config.dns.default_upstream;
   const inheritedQuota = groupConfig?.quota ?? config.network.device_quota;
+  const speed = formToSpeed(speedForm);
   const quota = formToQuota(quotaForm);
-  const limitError = [down, up].some((v) => v.trim() !== "" && !(Number(v) > 0 && Number.isInteger(Number(v))))
-    ? "Limits must be whole numbers above 0 (leave empty for unlimited)."
-    : null;
-  const aliasError = [...alias].length > 64 ? "The name must be at most 64 characters." : null;
+  const aliasError = [...alias].length > 64 ? "At most 64 characters." : null;
   const egressChoices = usableEgresses(config);
   const egressOff = egress !== "" && !egressChoices.some((e) => e.id === egress);
   const consent = base.tls_consent;
@@ -295,8 +391,6 @@ function ClientEditor({ view, config, onClose }: { view: ClientView; config: Con
 
   const save = async () => {
     setSaving(true);
-    const downKbps = optNumber(down);
-    const upKbps = optNumber(up);
     const profile: ClientProfile = {
       ...base,
       alias: opt(alias),
@@ -304,16 +398,40 @@ function ClientEditor({ view, config, onClose }: { view: ClientView; config: Con
       egress: opt(egress),
       dns_upstream: opt(dns),
       quota: quota.quota,
-      limit: downKbps !== undefined || upKbps !== undefined ? { down_kbps: downKbps, up_kbps: upKbps } : undefined,
+      limit: speed.limit,
       inspect_tls: inspect,
     };
-    const ok = await saveClient(profile, "Device updated");
+    // With the hours changed, the device and its rule are saved together.
+    const ok = hoursChanged
+      ? await saveConfig((c) => {
+          const clients = c.client ?? [];
+          const at = clients.findIndex((p) => p.mac === profile.mac);
+          if (at >= 0) clients[at] = profile;
+          else clients.push(profile);
+          c.client = clients;
+          const rules = c.rule ?? [];
+          const old = hoursRuleIndex(c, view.mac);
+          if (old >= 0) rules.splice(old, 1);
+          if (hoursOn) {
+            const rule: RuleConfig = {
+              name: `Internet hours: ${opt(alias) ?? deviceName(view)}`,
+              enabled: true,
+              clients: [view.mac],
+              schedule: { ...(hoursDays ? { days: hoursDays } : {}), start: hoursTo, end: hoursFrom },
+              action: "deny",
+            };
+            rules.unshift(rule);
+          }
+          c.rule = rules.length > 0 ? rules : undefined;
+        }, "Device updated")
+      : await saveClient(profile, "Device updated");
     setSaving(false);
     if (ok) onClose();
   };
 
   return (
     <Modal
+      wide
       title={`Edit ${deviceName(view)}`}
       onClose={onClose}
       footer={
@@ -323,7 +441,7 @@ function ClientEditor({ view, config, onClose }: { view: ClientView; config: Con
           </button>
           <button
             className="button button-primary"
-            disabled={saving || !!limitError || !!aliasError || egressOff || !!quota.error}
+            disabled={saving || !!speed.error || !!aliasError || egressOff || !!quota.error || !!hoursError}
             onClick={() => void save()}
           >
             Save
@@ -331,89 +449,92 @@ function ClientEditor({ view, config, onClose }: { view: ClientView; config: Con
         </>
       }
     >
-      <dl className="facts facts-compact">
-        <dt>Hardware address</dt>
-        <dd>
-          <span className="mono">{view.mac}</span>
-          {view.randomized_mac && (
-            <span className="tag" title="The device may use a different address on each network">
-              private
-            </span>
-          )}
-        </dd>
-        <dt>IP address</dt>
-        <dd className="address-list">{view.addrs.length > 0 ? view.addrs.map((a) => <AddressChip key={a} address={a} />) : "—"}</dd>
-        <dt>Data used</dt>
-        <dd>
-          <DataUsed mac={view.mac} listed={view.traffic} />
-        </dd>
-        {view.quota && (
-          <>
-            <dt>Allowance</dt>
-            <dd>
-              <AllowanceNow mac={view.mac} />
-            </dd>
-          </>
+      {/* What the device is, on one line: its address, where it is, its data. */}
+      <div className="device-facts">
+        <span className="mono" title="Hardware address">
+          {view.mac}
+        </span>
+        {view.randomized_mac && (
+          <span className="tag" title="The device may use a different address on each network">
+            private
+          </span>
         )}
-        <dt>Seen</dt>
-        <dd>{view.online ? "online now" : formatAgo(view.last_seen_ms)}</dd>
-      </dl>
-      <div className="form-grid">
-        <Field label="Name" error={aliasError} hint={view.hostname ? `It calls itself ${view.hostname}` : undefined}>
-          <input value={alias} onChange={(e) => setAlias(e.target.value)} placeholder={view.hostname ?? "e.g. Living room TV"} />
-        </Field>
-        <Field label="Group">
-          <select value={group} onChange={(e) => setGroup(e.target.value)}>
-            <option value="">No group</option>
-            {(config.group ?? []).map((g) => (
-              <option key={g.id} value={g.id}>
-                {g.name ?? g.id}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field
-          label="Outbound"
-          error={egressOff ? "This outbound is turned off; pick another or turn it on under Outbound." : null}
-          hint="Where this device's internet goes out."
-        >
-          <select value={egress} onChange={(e) => setEgress(e.target.value)}>
-            <option value="">Default ({egressLabel(config, inheritedEgress)})</option>
-            {egressOff && <option value={egress}>{egressLabel(config, egress)} (off)</option>}
-            {egressChoices.map((e) => (
-              <option key={e.id} value={e.id}>
-                {egressName(e)}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="DNS server">
-          <select value={dns} onChange={(e) => setDns(e.target.value)}>
-            <option value="">Default ({inheritedDns})</option>
-            {config.dns.upstream.map((u) => (
-              <option key={u.id} value={u.id}>
-                {u.id}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <QuotaFields
-          form={quotaForm}
-          onChange={setQuotaForm}
-          error={quota.error}
-          inherited={
-            inheritedQuota
-              ? `Empty: ${describeQuota(inheritedQuota)}, as ${groupConfig?.quota ? "its group has" : "every device has"}.`
-              : "Empty: unlimited."
-          }
-        />
-        <Field label="Download speed limit (kbit/s)" error={limitError} hint={formatKbps(optNumber(down))}>
-          <input inputMode="numeric" value={down} onChange={(e) => setDown(e.target.value)} placeholder="Unlimited" />
-        </Field>
-        <Field label="Upload speed limit (kbit/s)" hint={formatKbps(optNumber(up))}>
-          <input inputMode="numeric" value={up} onChange={(e) => setUp(e.target.value)} placeholder="Unlimited" />
-        </Field>
+        {view.addrs.map((a) => (
+          <AddressChip key={a} address={a} small />
+        ))}
+        <span className="device-facts-muted">{view.online ? "online now" : `seen ${formatAgo(view.last_seen_ms)}`}</span>
+        <span className="device-facts-muted">
+          <DataUsed mac={view.mac} listed={view.traffic} />
+        </span>
       </div>
+
+      <div className="dialog-columns">
+        <Rows>
+          <Section title="Device" />
+          <Row label="Name" error={aliasError} hint={view.hostname ? `calls itself ${view.hostname}` : undefined}>
+            <input className="input-l" value={alias} onChange={(e) => setAlias(e.target.value)} placeholder={view.hostname ?? "e.g. Living room TV"} data-autofocus />
+          </Row>
+          <Row label="Group">
+            <select className="input-l" value={group} onChange={(e) => setGroup(e.target.value)}>
+              <option value="">No group</option>
+              {(config.group ?? []).map((g) => (
+                <option key={g.id} value={g.id}>
+                  {g.name ?? g.id}
+                </option>
+              ))}
+            </select>
+          </Row>
+          <Section title="Internet" />
+          <Row label="Outbound" error={egressOff ? "Turned off: pick another, or turn it on under Outbound." : null}>
+            <select className="input-l" value={egress} onChange={(e) => setEgress(e.target.value)}>
+              <option value="">Default ({egressLabel(config, inheritedEgress)})</option>
+              {egressOff && <option value={egress}>{egressLabel(config, egress)} (off)</option>}
+              {egressChoices.map((e) => (
+                <option key={e.id} value={e.id}>
+                  {egressName(e)}
+                </option>
+              ))}
+            </select>
+          </Row>
+          <Row label="DNS server">
+            <select className="input-l" value={dns} onChange={(e) => setDns(e.target.value)}>
+              <option value="">Default ({inheritedDns})</option>
+              {config.dns.upstream.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.id}
+                </option>
+              ))}
+            </select>
+          </Row>
+          <Row label="Hours" error={hoursError} hint={hoursOn && hoursDays ? `only ${daysLabel(hoursDays)} (set in Rules)` : undefined}>
+            <input type="checkbox" checked={hoursOn} onChange={(e) => setHoursOn(e.target.checked)} aria-label="Internet only between two times" />
+            {hoursOn ? (
+              <>
+                <ClockSelect value={hoursFrom} onChange={setHoursFrom} label="Internet from" />
+                <span className="unit">to</span>
+                <ClockSelect value={hoursTo} onChange={setHoursTo} label="Internet until" />
+              </>
+            ) : (
+              <span className="unit">any time</span>
+            )}
+          </Row>
+        </Rows>
+
+        <Rows>
+          <Section title="Speed limit" />
+          <SpeedRows form={speedForm} onChange={setSpeedForm} inherited={groupConfig?.limit} />
+          <Section title="Data allowance" />
+          <QuotaRows
+            form={quotaForm}
+            onChange={setQuotaForm}
+            error={quota.error}
+            inherited={inheritedQuota ? `${groupConfig?.quota ? "its group's" : "every device's"}: ${describeAmount(inheritedQuota)}` : undefined}
+          />
+        </Rows>
+      </div>
+
+      {view.quota && <AllowanceNow mac={view.mac} />}
+
       <Toggle
         label="Allow HTTPS inspection for this device"
         checked={inspect}

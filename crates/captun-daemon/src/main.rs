@@ -5,6 +5,7 @@
 
 mod capacity;
 mod dns;
+mod egress_health;
 mod engine_glue;
 mod env;
 mod hub;
@@ -158,6 +159,8 @@ async fn main() -> anyhow::Result<()> {
     let traffic = tokio::spawn(traffic::run(hub.clone()));
     // Each device's data use, for the Usage page and the data allowances.
     let usage = tokio::spawn(usage::run(hub.clone()));
+    // Each outbound's health, for the app and for backups to take over.
+    let egress_health = tokio::spawn(egress_health::run(hub.clone()));
     // With the GUI keeping the settings, autostart runs once they arrive.
     if config_file.is_some() {
         hub.autostart();
@@ -174,6 +177,7 @@ async fn main() -> anyhow::Result<()> {
     monitor.abort();
     traffic.abort();
     usage.abort();
+    egress_health.abort();
     hub.shutdown().await;
     // What was counted since the last save.
     hub.save_usage().await;

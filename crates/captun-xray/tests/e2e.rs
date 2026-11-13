@@ -143,6 +143,7 @@ async fn vless_link_carries_tcp_and_udp_through_the_sidecar() {
             config_file: None,
         },
         udp: Default::default(),
+        fallback: None,
         enabled: true,
     }]);
 

@@ -266,6 +266,9 @@ pub(crate) fn refused_locally(hub: &Hub, request: &FlowRequest<'_>) -> bool {
 /// Resolves the egress carrying `egress` for `protocol`, honouring the egress's
 /// UDP policy. A missing outbound fails closed.
 fn outbound_for(hub: &Hub, egress: &captun_core::EgressId, protocol: Protocol) -> Option<Arc<dyn captun_outbound::Outbound>> {
+    // Its backup while it is down: an open flow it carried then no longer
+    // goes out the same outbound, so it ends and reconnects through the backup.
+    let egress = &hub.egress_in_use(egress);
     let outbounds = hub.outbounds();
     let selected = match protocol {
         Protocol::Udp => outbounds.for_udp(egress),
@@ -349,8 +352,10 @@ pub(crate) enum FlowsEnded {
 /// in, its group, its own outbound and its speed limit (a flow takes its
 /// limit when it starts). Its name, its DNS server and HTTPS inspection do
 /// not. No settings at all decide as the defaults do.
-fn deciding(profile: Option<&ClientProfile>) -> (ClientState, Option<&str>, Option<&EgressId>, Option<RateLimit>) {
-    profile.map_or((ClientState::default(), None, None, None), |p| (p.state, p.group.as_deref(), p.egress.as_ref(), p.limit))
+fn deciding(profile: Option<&ClientProfile>) -> (ClientState, Option<&str>, Option<&EgressId>, Option<RateLimit>, Option<u64>) {
+    profile.map_or((ClientState::default(), None, None, None, None), |p| {
+        (p.state, p.group.as_deref(), p.egress.as_ref(), p.limit, p.paused_until_ms)
+    })
 }
 
 /// The flows a change from `previous` to `current` ends. Outbounds, rules and

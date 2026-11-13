@@ -214,9 +214,11 @@ textarea {
     transition: none !important;
   }
 
-  /* Except the wheel while sharing turns on or off: like a spinner, it is
-     what says the app is at work, and it stops when the work is done. */
-  .power-busy .power-helm {
+  /* Except the wheel: while sharing turns on or off it is what says the app
+     is at work, like a spinner, and while sharing its slow turn says the
+     app is on the job (the user asked for it to keep turning). */
+  .power-busy .power-helm,
+  .power-on .power-helm {
     animation: helm-turn 3s linear infinite !important;
   }
 }
@@ -467,6 +469,20 @@ textarea {
 /* The page area: a column, so Home can fill what is left under a banner while
    other pages keep their own height and scroll. A control that Tab scrolls
    into view stops short of the edge, so its focus ring shows whole. */
+/* The page and, floating over its top, the connection's notice. */
+.main-area {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* Home is made to fit the window, which has one size: it never scrolls. */
+.main.main-home {
+  overflow: hidden;
+}
+
 .main {
   display: flex;
   flex-direction: column;
@@ -522,6 +538,11 @@ textarea {
   font-weight: 600;
   text-transform: capitalize;
   white-space: nowrap;
+}
+
+/* Words kept as written: units ("38 ms") must not be capitalised. */
+.pill-plain {
+  text-transform: none;
 }
 
 .pill-ok {
@@ -807,11 +828,19 @@ textarea {
 }
 
 /* A device's allowance in its dialog, with the ways to start it over or give more. */
+/* A device's allowance this period, under its settings, with the ways to
+   give more or start over. */
 .allowance {
-  display: inline-flex;
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 12px;
+  font-size: var(--fs-sm);
+}
+
+.allowance-label {
+  color: var(--text-muted);
+  font-weight: 600;
 }
 
 .allowance-over {
@@ -823,20 +852,139 @@ textarea {
   gap: 12px;
 }
 
-.select-narrow {
-  flex: none;
-  width: auto;
-}
-
-.input-narrow {
-  flex: none;
-  width: 90px;
-}
-
 .input-with-button > input,
-.input-with-button > select:not(.select-narrow) {
+.input-with-button > select {
   min-width: 0;
   flex: 1 1 0;
+}
+
+/* ---- Compact forms: one setting per line ----------------------------------- */
+
+/* Each setting's name on the left, its controls on the right, sized to what
+   they hold (a speed, a few words) instead of stretched across. */
+.rows {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-content: start;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.row {
+  display: contents;
+}
+
+.row-label {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.row-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.row-control > input,
+.row-control > select {
+  min-width: 0;
+}
+
+.row-hint {
+  min-width: 0;
+  color: var(--text-faint);
+  font-size: var(--fs-xs);
+}
+
+.row-error {
+  flex-basis: 100%;
+  color: var(--danger);
+  font-size: var(--fs-xs);
+}
+
+/* A small heading across both columns, in brass. */
+.rows-section {
+  grid-column: 1 / -1;
+  margin-top: 6px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.rows > .rows-section:first-child {
+  margin-top: 0;
+}
+
+/* Control widths for what they hold: a few digits, a short choice, a name. */
+.row-control > .input-xs {
+  flex: none;
+  width: 62px;
+}
+
+.row-control > .input-s {
+  flex: none;
+  width: 84px;
+}
+
+.row-control > .select-unit {
+  flex: none;
+  width: 66px;
+}
+
+.row-control > .input-m {
+  flex: none;
+  width: 140px;
+}
+
+.row-control > .input-l {
+  flex: 1 1 140px;
+  width: auto;
+  max-width: 220px;
+}
+
+.unit {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+/* A dialog's settings in two columns: what it is and where its internet goes
+   on the left, its limits on the right. */
+.dialog-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px 24px;
+}
+
+@media (max-width: 560px) {
+  .dialog-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* What a device is, on one line at the top of its dialog. */
+.device-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-sunken);
+  font-size: var(--fs-sm);
+}
+
+.device-facts-muted {
+  color: var(--text-muted);
 }
 
 /* ---- Cards, tiles ------------------------------------------------------ */
@@ -930,17 +1078,31 @@ textarea {
 }
 
 /* Notices across the top of a page: an icon, a bold line, the details. */
+/* The connection's notice floats over the top of the page, a card of its
+   own that never pushes the page down; it can be closed. Its tint lies on a
+   solid card, so the page below never shows through. */
 .banner {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  z-index: 6;
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 10px 14px 10px 12px;
-  margin-bottom: 12px;
+  width: min(560px, calc(100% - 32px));
+  padding: 9px 8px 9px 12px;
   border-radius: var(--radius);
   border: 1px solid var(--danger-line);
   border-left: 3px solid var(--danger);
-  background: var(--danger-soft);
+  background: linear-gradient(var(--danger-soft), var(--danger-soft)), var(--bg-elev);
+  box-shadow: var(--shadow-pop);
   color: var(--text);
+  transform: translateX(-50%);
+}
+
+.banner-close {
+  flex: none;
+  margin: -4px 0 -4px auto;
 }
 
 .banner > svg {
@@ -960,7 +1122,7 @@ textarea {
 .banner-warn {
   border-color: var(--warn-line);
   border-left-color: var(--warn);
-  background: var(--warn-soft);
+  background: linear-gradient(var(--warn-soft), var(--warn-soft)), var(--bg-elev);
 }
 
 .banner-warn > svg {
@@ -1152,7 +1314,7 @@ textarea {
   position: absolute;
   inset: -22%;
   border-radius: 50%;
-  background: radial-gradient(closest-side, rgb(250 214 130 / 32%), rgb(227 176 78 / 14%) 55%, rgb(168 116 31 / 0%));
+  background: radial-gradient(closest-side, rgb(250 214 130 / 36%), rgb(227 176 78 / 16%) 55%, rgb(168 116 31 / 0%));
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.4s ease;
@@ -1164,7 +1326,7 @@ textarea {
   width: 100%;
   height: 100%;
   overflow: visible;
-  opacity: 0.72;
+  opacity: 0.92;
   transition: opacity 0.2s ease;
   /* The wheel's turn always exists but waits, so it keeps its angle between
      states instead of snapping back. 3 s is one turn while sharing turns on
@@ -1195,16 +1357,29 @@ textarea {
   stroke-width: 5;
 }
 
-/* The handles, turned wood with brass ends: long and round. Dim at rest,
-   lit while the wheel is at work and while devices can join. */
+/* The handles, turned wood: long and round. At rest the whole wheel is dark
+   brown wood; turning on or off it brightens to polished brass; once sharing
+   it takes on a touch of sea green, the theme's "all is well". */
 .helm-handles {
-  stroke: #7d5f2a;
+  stroke: #4f3416;
   stroke-width: 10;
 }
 
-.power-busy .helm-handles,
-.power-on .helm-handles {
+.power-busy .helm-rim,
+.power-busy .helm-band,
+.power-busy .helm-spokes,
+.power-busy .helm-handles {
   stroke: url(#power-lit);
+}
+
+.power-on .helm-rim,
+.power-on .helm-band,
+.power-on .helm-spokes {
+  stroke: url(#power-sea);
+}
+
+.power-on .helm-handles {
+  stroke: url(#power-sea-lit);
 }
 
 .power:hover:not(:disabled) .power-helm,
@@ -1218,12 +1393,14 @@ textarea {
   opacity: 0.55;
 }
 
+/* Sharing: a soft sea-green glow instead of the brass one. */
 .power-on .power-glow {
+  background: radial-gradient(closest-side, rgb(79 207 164 / 24%), rgb(79 207 164 / 9%) 55%, rgb(79 207 164 / 0%));
   opacity: 1;
 }
 
-/* Turning on or off: the wheel turns briskly. Sharing: it keeps a calm turn
-   (PowerButton sets the speed without moving the wheel).
+/* Turning on or off: the wheel turns briskly. Sharing: it keeps a slow, calm
+   turn and never stops (PowerButton sets the speed without moving the wheel).
    Only transform changes, so the compositor turns the wheel without
    repainting it; the rules under "Motion" stop it while the window is hidden
    and for reduced motion. */
@@ -1240,7 +1417,7 @@ textarea {
 }
 
 .power-on {
-  color: var(--text);
+  color: #cdeee0;
 }
 
 .power-error {
@@ -1327,7 +1504,11 @@ textarea {
 }
 
 .hero-problem {
+  display: -webkit-box;
+  overflow: hidden;
   color: var(--danger);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 
 .hero-links {
@@ -3437,4 +3618,106 @@ input[type="radio"] {
 .guide-needs {
   color: var(--warn);
   font-size: 12px;
+}
+
+/* ---- Menus: a button that opens a short list of choices ---------------- */
+
+.menu {
+  position: relative;
+  display: inline-flex;
+  vertical-align: middle;
+}
+
+.menu-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 170px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-pop);
+  text-align: left;
+}
+
+.menu-list-end {
+  right: 0;
+}
+
+.menu-list-start {
+  left: 0;
+}
+
+.menu-list > button {
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.menu-list > button:hover,
+.menu-list > button:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.menu-list > button:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
+/* A toast's one button, under its words. */
+.toast-action {
+  display: block;
+  margin-top: 4px;
+}
+
+/* ---- Joining the Wi-Fi by QR code -------------------------------------- */
+
+.qr-join {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px 20px;
+}
+
+.qr {
+  flex: none;
+  border-radius: 10px;
+  box-shadow: 0 0 0 1px var(--border-strong);
+}
+
+.qr-join-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.qr-join-text > p {
+  margin: 0 0 12px;
+}
+
+.qr-join-text .facts-compact {
+  margin-bottom: 0;
+}
+
+.qr-join-text dd {
+  overflow-wrap: anywhere;
+}
+
+/* A time of day: "22:30" and its arrow, two of them on a line in a dialog's column. */
+.row-control > .input-time {
+  flex: none;
+  width: 72px;
+  padding-left: 8px;
+  padding-right: 20px;
+  background-position: right 6px center;
+  font-variant-numeric: tabular-nums;
 }

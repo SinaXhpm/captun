@@ -40,7 +40,8 @@ import { Empty, Field, Pill, Switch, Toggle } from "../components/Form";
 import { ConfirmDialog, Modal } from "../components/Modal";
 import { useService } from "../service";
 import { PLATFORM, useAdapters } from "../system";
-import type { Config, EgressConfig, EgressTestResult, InterfaceInfo, InterfaceKind, LinkSummary, UdpPolicy, XrayStatus } from "../types";
+import { formatAgo } from "../format";
+import type { Config, EgressConfig, EgressHealth, EgressTestResult, InterfaceInfo, InterfaceKind, LinkSummary, UdpPolicy, XrayStatus } from "../types";
 import { opt, validateEgressId, validateTarget } from "../validation";
 
 const KIND_ICON: Record<InterfaceKind, ComponentType<LucideProps>> = {
@@ -105,6 +106,25 @@ function configFileError(path: string): string | null {
 }
 
 type TestState = EgressTestResult | "running";
+
+/** The pill for what the regular check last found, when it found anything. */
+function HealthPill({ health }: { health: EgressHealth | undefined }) {
+  if (!health || health.state === "unknown") return null;
+  const when = health.checked_at_ms != null ? `checked ${formatAgo(health.checked_at_ms)}` : "";
+  if (health.state === "down") {
+    return (
+      <Pill tone="danger" plain title={[health.error, when].filter(Boolean).join(" · ")}>
+        Not working
+      </Pill>
+    );
+  }
+  // Working, though the last check may have failed once (two in a row make it down).
+  return (
+    <Pill tone={health.error ? "warn" : "ok"} plain title={[health.error ? `last check failed: ${health.error}` : "works", when].filter(Boolean).join(" · ")}>
+      {health.latency_ms != null ? `${health.latency_ms} ms` : "Works"}
+    </Pill>
+  );
+}
 
 /** What the editor opens on: an outbound, a new one, or a new one for an adapter. */
 type EditTarget = { egress: EgressConfig | null; adapter?: string };
@@ -190,6 +210,9 @@ export function Egresses() {
           const Icon = egressIcon(e, adapter);
           const on = isEnabled(e);
           const t = tests[e.id];
+          // The regular check's finding; a test run by hand shows instead while it is newer.
+          const health = on ? status?.egress_health?.find((h) => h.id === e.id) : undefined;
+          const backup = e.fallback ? config.egress.find((x) => x.id === e.fallback) : undefined;
           const isDefault = config.network.default_egress === e.id;
           const details =
             e.type === "xray"
@@ -213,7 +236,15 @@ export function Egresses() {
                 <div className="cell-sub" title={adapter?.description ?? undefined}>
                   {details}
                   {e.udp !== undefined && e.udp !== "native" && ` · UDP ${udpLabel(e.udp)}`}
+                  {backup && ` · backup: ${egressName(backup)}`}
                 </div>
+                {!t && health?.state === "down" && (
+                  <div className={health.using_fallback ? "field-warn" : "field-error"}>
+                    {health.using_fallback && backup
+                      ? `Not working, so its devices use ${egressName(backup)} until it works again.`
+                      : `Not working${health.error ? `: ${health.error}` : "."}`}
+                  </div>
+                )}
                 {t && t !== "running" && !t.ok && <div className="field-error">{t.error}</div>}
                 {t && t !== "running" && t.ok && t.udp === false && e.udp !== "block" && (
                   <div className="field-warn">
@@ -225,10 +256,14 @@ export function Egresses() {
               {t === "running" ? (
                 <span className="muted">testing…</span>
               ) : t?.ok ? (
-                <Pill tone="ok">{t.latency_ms != null ? `${t.latency_ms} ms` : "works"}</Pill>
+                <Pill tone="ok" plain>
+                  {t.latency_ms != null ? `${t.latency_ms} ms` : "Works"}
+                </Pill>
               ) : t ? (
                 <Pill tone="danger">failed</Pill>
-              ) : null}
+              ) : (
+                <HealthPill health={health} />
+              )}
               <div className="row-actions">
                 <button
                   className="icon-button"
@@ -380,6 +415,7 @@ function EgressEditor({ initial, adapterName, config, adapters, onClose }: Edito
   const [udp, setUdp] = useState<UdpMode>(udpMode(initial?.udp));
   const [udpVia, setUdpVia] = useState(typeof initial?.udp === "object" ? initial.udp.via : "");
   const [enabled, setEnabled] = useState(initial ? isEnabled(initial) : true);
+  const [fallback, setFallback] = useState(initial?.fallback ?? "");
   const [id, setId] = useState("");
   const [showVirtual, setShowVirtual] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -445,6 +481,8 @@ function EgressEditor({ initial, adapterName, config, adapters, onClose }: Edito
 
   const others = config.egress.filter((e) => e.id !== initial?.id && isEnabled(e));
   const udpTargets = others.filter((e) => e.type !== "http");
+  // A backup that blocks everything would be no backup at all.
+  const backups = others.filter((e) => e.type !== "block");
   // A new outbound gets an ID made from its name unless one is typed.
   const autoId = newEgressId(config, opt(name) ?? (type === "direct" ? iface || "system" : type));
   const finalId = initial?.id ?? (opt(id) ?? autoId);
@@ -471,7 +509,13 @@ function EgressEditor({ initial, adapterName, config, adapters, onClose }: Edito
 
   const build = (): EgressConfig => {
     const policy: UdpPolicy | undefined = udp === "native" ? undefined : udp === "block" ? "block" : { via: udpVia };
-    const common = { id: finalId, name: opt(name), udp: policy, enabled: enabled ? undefined : false };
+    const common = {
+      id: finalId,
+      name: opt(name),
+      udp: policy,
+      fallback: type === "block" ? undefined : opt(fallback),
+      enabled: enabled ? undefined : false,
+    };
     const credentials = { server: server.trim(), username: opt(username), password: password === "" ? undefined : password, via: opt(via) };
     switch (type) {
       case "direct":
@@ -691,6 +735,23 @@ function EgressEditor({ initial, adapterName, config, adapters, onClose }: Edito
               <div />
             )}
           </>
+        )}
+
+        {type !== "block" && (
+          <Field label="If it stops working" hint="Every outbound is checked every 30 seconds; its devices come back once it works.">
+            <select value={fallback} onChange={(e) => setFallback(e.target.value)}>
+              <option value="">Keep trying it</option>
+              {/* A backup turned off since keeps its place, so saving does not drop it unseen. */}
+              {fallback !== "" && !backups.some((e) => e.id === fallback) && (
+                <option value={fallback}>Switch to {fallback} (off)</option>
+              )}
+              {backups.map((e) => (
+                <option key={e.id} value={e.id}>
+                  Switch to {egressName(e)}
+                </option>
+              ))}
+            </select>
+          </Field>
         )}
 
         <div className="field field-wide">

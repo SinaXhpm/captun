@@ -445,6 +445,10 @@ pub struct ClientProfile {
     /// Overrides the group and global data allowance for this station.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<Quota>,
+    /// Paused: no internet until then (ms since the epoch); it comes back by
+    /// itself. A time already past means nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<RateLimit>,
     /// The admin allows TLS inspection for this station. It only takes effect
@@ -465,6 +469,7 @@ impl ClientProfile {
             egress: None,
             dns_upstream: None,
             quota: None,
+            paused_until_ms: None,
             limit: None,
             inspect_tls: false,
             tls_consent: None,
@@ -710,6 +715,7 @@ fn default_egresses() -> Vec<EgressConfig> {
         name: Some("System default".into()),
         kind: EgressKind::Direct { interface: None },
         udp: Default::default(),
+        fallback: None,
         enabled: true,
     }]
 }

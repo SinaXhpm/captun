@@ -43,20 +43,26 @@ root and without installing any app on the phone.
 
 ## Features
 
-- **Wi-Fi hotspot** with your own network name and password.
+- **Wi-Fi hotspot** with your own network name and password, and a QR code
+  that phones scan to join without typing.
 - **Cable sharing:** give devices on a network cable (or a USB network
   adapter) your internet, with addresses handed out automatically (DHCP).
 - **USB to phone (reverse tethering)** for Android: no root, no app on the
   phone; Captun has adb built in. Captun only *gives* internet and never uses
   the phone's.
-- **Device list:** every connected device, with its traffic, approval,
-  blocking and a device limit.
+- **Device list:** every connected device, with its maker and kind (phone,
+  laptop, TV…), its traffic, approval, blocking and a device limit. Pause a
+  device's internet for 15 minutes, an hour or until morning, or give it
+  internet hours (no internet at night).
 - **Per-device outbound:** each device or group goes out the way you choose:
   - any network adapter of your computer (Ethernet, Wi-Fi, a VPN adapter),
   - a **SOCKS5**, **HTTP** or **HTTPS proxy** (chains supported),
   - a **VPN link** you paste: **VLESS** (including REALITY), **VMess**,
     **Trojan**, **Shadowsocks** and **Hysteria2**, run by the bundled
     [Xray-core](https://github.com/XTLS/Xray-core).
+
+  Every outbound is checked every 30 seconds, with how fast it answers; give
+  one a backup, and its devices move to the backup while it is not working.
 - **Rules:** by device, website name, address range, port, protocol and time
   of day; online blocklists (updated only when you press "Update lists");
   ready-made rules for ad blocking and popular apps.
@@ -65,10 +71,14 @@ root and without installing any app on the phone.
   option to make devices use it.
 - **Speed limits and data allowances** per device, per group or for every
   device (for example 2 GB a day, then slowed down), and a **Usage** page
-  that shows what each device used per hour or per day.
+  that shows what each device used per hour or per day, and saves it as a CSV
+  file for a spreadsheet (for example a monthly report per device).
 - **What devices can reach:** keep them away from this computer, from each
   other or from your home network.
-- **A desktop app** that starts and talks to the Captun service for you.
+- **A desktop app** that starts and talks to the Captun service for you, and
+  tells you (as desktop notifications) when a new device joins or waits to be
+  allowed, when a device has used 80% or all of its allowance, and what was
+  used last week.
 
 Planned: HTTPS inspection that works **only with the explicit consent of the
 device's user**, given on the device itself (it is not active in this
@@ -118,7 +128,11 @@ cd apps/desktop && npm install && npx tauri dev
 
 `node scripts/release.mjs` builds an installer with the service and Xray-core
 next to the app. On Windows it installs for all users in
-`C:\Program Files\Captun` and asks for administrator approval once.
+`C:\Program Files\Captun` and asks for administrator approval once. On Linux it
+makes a `.deb`, an `.rpm` and an AppImage. Build them on the oldest system
+they should run on, as a program asks for the C library of the system it was
+built on: built on Ubuntu 22.04, they run on Ubuntu 22.04, Debian 12, Fedora 37
+and newer.
 
 The app starts the service itself (with UAC on Windows, polkit on Linux, the
 administrator prompt on macOS). Settings are saved encrypted, readable only
@@ -199,6 +213,9 @@ Windows installers also include [WinDivert](https://github.com/basil00/WinDivert
 [scripts/windivert.lock.json](scripts/windivert.lock.json): the packet capture
 driver Captun uses on Windows. Its driver carries Microsoft's Windows Hardware
 Compatibility signature.
+
+The app names devices' makers from the IEEE Registration Authority's public
+list of hardware address prefixes (MA-L).
 
 ## License
 

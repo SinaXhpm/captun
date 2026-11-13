@@ -107,7 +107,14 @@ pub enum Request {
     /// Data use over time, for the Usage page: what was used between each
     /// two neighbouring `bounds` (ms since the epoch, rising), by one device
     /// or by all together, and what each device used over the whole span.
-    GetUsage { bounds: Vec<u64>, device: Option<MacAddr> },
+    GetUsage {
+        bounds: Vec<u64>,
+        device: Option<MacAddr>,
+        /// Also each device's use in each stretch (`UsageReport::series`), for
+        /// an export.
+        #[serde(default)]
+        by_device: bool,
+    },
     /// Starts a device's data allowance over now: what it used so far in
     /// this period stops counting, and any extra given for it is gone.
     ResetQuota { mac: MacAddr },
@@ -268,6 +275,9 @@ pub struct ServiceStatus {
     pub clients_online: usize,
     pub dns_running: bool,
     pub capabilities: Capabilities,
+    /// How each outbound's health checks stand, in the settings' order.
+    #[serde(default)]
+    pub egress_health: Vec<EgressHealth>,
     #[serde(default)]
     pub tether: TetherStatus,
     /// The engine that runs VPN-link outbounds.
@@ -436,6 +446,9 @@ pub struct ClientView {
     /// Its data allowance and how much of it is used, when it has one.
     #[serde(default)]
     pub quota: Option<QuotaUse>,
+    /// Paused until then (ms since the epoch), while the pause lasts.
+    #[serde(default)]
+    pub paused_until_ms: Option<u64>,
     pub group: Option<String>,
     /// Egress pinned on the profile, if any.
     pub egress: Option<EgressId>,
@@ -514,6 +527,42 @@ pub struct DeviceUsage {
     pub up: u64,
 }
 
+/// One device's use in each stretch asked about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSeries {
+    pub mac: MacAddr,
+    pub buckets: Vec<UsageBytes>,
+}
+
+/// Whether an outbound works, by the health check the service runs on it
+/// now and then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EgressHealthState {
+    /// Not checked yet (just started, or just added).
+    #[default]
+    Unknown,
+    Working,
+    /// Its last checks failed: its traffic goes to its backup, if it has one.
+    Down,
+}
+
+/// An outbound's last health check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressHealth {
+    pub id: EgressId,
+    pub state: EgressHealthState,
+    /// How long the check's connection took to open, when it did.
+    pub latency_ms: Option<u64>,
+    /// When it was last checked (ms since the epoch).
+    pub checked_at_ms: Option<u64>,
+    /// Why the last check failed, when it did.
+    pub error: Option<String>,
+    /// Its traffic goes to its backup now, as it is down.
+    #[serde(default)]
+    pub using_fallback: bool,
+}
+
 /// Data use over a span, as [`Request::GetUsage`] asks for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageReport {
@@ -523,6 +572,9 @@ pub struct UsageReport {
     pub devices: Vec<DeviceUsage>,
     /// The oldest use still kept (ms since the epoch), if any is.
     pub kept_since_ms: Option<u64>,
+    /// Each device's use in each stretch, when asked for (`by_device`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series: Vec<DeviceSeries>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

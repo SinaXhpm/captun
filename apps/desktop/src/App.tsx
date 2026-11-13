@@ -10,6 +10,7 @@ import {
   Users,
   type LucideProps,
 } from "lucide-react";
+import { Alerts } from "./alerts";
 import { AboutDialog } from "./components/AboutDialog";
 import { ConnectionBanner } from "./components/ConnectionBanner";
 import { WindowControls } from "./components/WindowControls";
@@ -177,13 +178,19 @@ export function App() {
           </span>
           {PLATFORM !== "mac" && <WindowControls />}
         </header>
-        <main className="main">
+        <div className="main-area">
+          {/* Floats over the top of the page: it never pushes the page down. */}
           <ConnectionBanner />
-          {/* The top bar shows where you are; the heading is for screen readers. */}
-          <h1 className="visually-hidden">{current?.label}</h1>
-          {view}
-        </main>
+          {/* Home is made to fit the window and never scrolls; other pages do. */}
+          <main className={page === "home" ? "main main-home" : "main"}>
+            {/* The top bar shows where you are; the heading is for screen readers. */}
+            <h1 className="visually-hidden">{current?.label}</h1>
+            {view}
+          </main>
+        </div>
         {about && <AboutDialog onClose={() => setAbout(false)} />}
+        {/* Desktop notifications: new devices, allowances, the weekly sum. */}
+        <Alerts />
       </div>
     </NavContext.Provider>
   );

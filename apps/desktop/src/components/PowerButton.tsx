@@ -4,8 +4,8 @@ import { useEffect, useRef } from "react";
 export type PowerPhase = "off" | "busy" | "on" | "error" | "unavailable";
 
 /** The wheel's speed while sharing, against the turning-on speed (one turn
- * in 3 s, set in styles.css): one calm turn in 14 s. */
-const SAILING_RATE = 3 / 14;
+ * in 3 s, set in styles.css): one slow, calm turn in 18 s. */
+const SAILING_RATE = 3 / 18;
 /** Where the wheel starts from rest when sharing turns on or off: slowly,
  * gathering speed, as a hand puts its weight into it. */
 const FROM_REST = 0.12;
@@ -39,13 +39,14 @@ const SPOKES = rays(ANGLES, 68, 80);
 const HANDLES = rays(ANGLES, 81, 93);
 
 /**
- * The big round start/stop button, drawn as a ship's wheel in brass: this
- * computer is the hub in the middle (the icon and word), the handles round
- * the rim are the devices. Turning sharing on or off, the wheel is put to
- * work: it gathers speed and turns briskly until it is done, even when the
- * system asks for less motion, as it is what says the app is busy. Once
- * sharing is on the handles light up and the wheel keeps a calm turn; when
- * sharing is off it rests where it stopped.
+ * The big round start/stop button, drawn as a ship's wheel: this computer is
+ * the hub in the middle (the icon and word), the handles round the rim are
+ * the devices. At rest it is dark brown wood. Turning sharing on or off, the
+ * wheel is put to work: it brightens to polished brass, gathers speed and
+ * turns briskly until it is done. Once sharing is on it takes on a touch of
+ * sea green and slows to a calm turn that never stops. Both turns run even
+ * when the system asks for less motion: they are what says the app is busy,
+ * and that it is sharing. When sharing is off it rests where it stopped.
  */
 export function PowerButton({
   phase,
@@ -93,15 +94,29 @@ export function PowerButton({
       <span className="power-glow" aria-hidden="true" />
       <svg ref={helm} className="power-helm" viewBox="0 0 200 200" aria-hidden="true">
         <defs>
+          {/* At rest: dark brown wood. */}
           <linearGradient id="power-ink" gradientUnits="userSpaceOnUse" x1="64" y1="12" x2="136" y2="188">
-            <stop offset="0" stopColor="#f7dc92" />
-            <stop offset="0.5" stopColor="#e3b04e" />
-            <stop offset="1" stopColor="#a8741f" />
+            <stop offset="0" stopColor="#a87c48" />
+            <stop offset="0.5" stopColor="#7a4f24" />
+            <stop offset="1" stopColor="#4b2e12" />
           </linearGradient>
+          {/* At work (turning on or off): polished brass, a little brighter. */}
           <linearGradient id="power-lit" gradientUnits="userSpaceOnUse" x1="64" y1="4" x2="136" y2="196">
-            <stop offset="0" stopColor="#fff6dc" />
-            <stop offset="0.45" stopColor="#f8d98c" />
-            <stop offset="1" stopColor="#dca447" />
+            <stop offset="0" stopColor="#fff8e2" />
+            <stop offset="0.45" stopColor="#fadf98" />
+            <stop offset="1" stopColor="#e6ae4e" />
+          </linearGradient>
+          {/* Sharing: brass with a touch of sea green, the rim and spokes … */}
+          <linearGradient id="power-sea" gradientUnits="userSpaceOnUse" x1="64" y1="12" x2="136" y2="188">
+            <stop offset="0" stopColor="#e9dfa8" />
+            <stop offset="0.5" stopColor="#bdb877" />
+            <stop offset="1" stopColor="#5f9c7c" />
+          </linearGradient>
+          {/* … and the handles, the devices, lit with a little more of it. */}
+          <linearGradient id="power-sea-lit" gradientUnits="userSpaceOnUse" x1="64" y1="4" x2="136" y2="196">
+            <stop offset="0" stopColor="#eef3cf" />
+            <stop offset="0.5" stopColor="#bcd9a4" />
+            <stop offset="1" stopColor="#7ab894" />
           </linearGradient>
         </defs>
         <circle className="helm-rim" cx="100" cy="100" r="64" />

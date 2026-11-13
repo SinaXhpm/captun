@@ -27,6 +27,9 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }
+# Desktop notifications (a device joined, an allowance ran low). 2.4.0 is the
+# newest that works with tauri 2.11; later ones need tauri 2.12.
+tauri-plugin-notification = "=2.4.0"
 tokio.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true

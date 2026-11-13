@@ -446,6 +446,11 @@ pub(crate) struct Hub {
     /// The devices that used up their data allowance, with the speed each is
     /// slowed to (none: cut off). Taken after `over_limit` when both are.
     pub(crate) over_quota: Mutex<HashMap<MacAddr, Option<u64>>>,
+    /// The devices whose pause was in force when the rules were last put in
+    /// (`crate::usage` lets them back in when it ends).
+    pub(crate) paused_now: Mutex<HashSet<MacAddr>>,
+    /// What the outbounds' health checks found (`crate::egress_health`).
+    pub(crate) egress_health: Mutex<HashMap<captun_core::EgressId, crate::egress_health::Health>>,
     pub(crate) meter: Arc<TrafficMeter>,
     /// The last speed reading, taken once a second while a GUI is connected
     /// (`crate::traffic`): what the next one measures from, and the speeds
@@ -578,6 +583,8 @@ impl Hub {
                     crate::usage::now_ms(),
                 )),
                 over_quota: Mutex::new(HashMap::new()),
+                paused_now: Mutex::new(HashSet::new()),
+                egress_health: Mutex::new(HashMap::new()),
                 meter,
                 speeds: Mutex::new(Speeds::default()),
                 backend,
@@ -1129,6 +1136,11 @@ impl Hub {
         }
         // The devices over their data allowance, as last counted.
         policy = policy.with_over_quota(lock(&self.over_quota).clone());
+        // The devices paused now; `check_pauses` lets each back in when its
+        // pause ends.
+        let paused = crate::usage::paused_at(config, crate::usage::now_ms());
+        lock(&self.paused_now).clone_from(&paused);
+        policy = policy.with_paused(paused);
         write(&self.policy, Arc::new(policy));
     }
 
@@ -1241,7 +1253,7 @@ impl Hub {
                 crate::engine_glue::test_rules(self, &target, device, port, protocol)
                     .map(|result| Response::RuleTest(Box::new(result)))
             }
-            Request::GetUsage { bounds, device } => self.usage_report(bounds, device).await.map(Response::Usage),
+            Request::GetUsage { bounds, device, by_device } => self.usage_report(bounds, device, by_device).await.map(Response::Usage),
             Request::ResetQuota { mac } => self.reset_quota(mac).map(|()| Response::Ok),
             Request::AddQuota { mac, mb } => self.add_quota(mac, mb).map(|()| Response::Ok),
         }
@@ -1338,6 +1350,7 @@ impl Hub {
             access_network: self.access_status(),
             clients_online: lock(&self.registry).online_count(),
             dns_running: lock(&self.dns).is_some(),
+            egress_health: self.egress_health_view(&config),
             capabilities: Capabilities {
                 hotspot: notes.hotspot,
                 band_selection: notes.band_selection,
@@ -1784,6 +1797,9 @@ impl Hub {
                 state: profile.map(|p| p.state).unwrap_or_default(),
                 over_limit: over_limit.contains(&mac),
                 quota: self.quota_use(&config, &mac),
+                paused_until_ms: profile
+                    .and_then(|p| p.paused_until_ms)
+                    .filter(|until| i64::try_from(*until).is_ok_and(|until| until > crate::usage::now_ms())),
                 group: profile.and_then(|p| p.group.clone()),
                 egress: profile.and_then(|p| p.egress.clone()),
                 effective_egress: policy.egress_for(&mac).clone(),
@@ -2462,6 +2478,7 @@ mod tests {
             name: None,
             kind: captun_core::EgressKind::Xray { link: None, config_file: Some(path) },
             udp: captun_core::UdpPolicy::Native,
+            fallback: None,
             enabled: true,
         }
     }

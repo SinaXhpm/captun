@@ -13,8 +13,8 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
-/// The project's home on the web: its GitHub page.
-pub(crate) const WEBSITE: &str = "https://github.com/SinaXhpm/captun";
+/// The project's home on the web.
+pub(crate) const WEBSITE: &str = "https://captun.sinaxhpm.com";
 /// The GitHub repository, `owner/name`. Releases published there are what
 /// "Check for updates" compares against.
 pub(crate) const REPOSITORY: &str = "SinaXhpm/captun";

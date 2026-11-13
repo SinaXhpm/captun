@@ -102,8 +102,12 @@ export const api = {
    */
   testRules: (target: string, device: MacAddr | null, port: number | null, protocol: Protocol) =>
     call<RuleTestResult>("test_rules", { target, device, port, protocol }),
-  /** Data use between each two neighbouring `bounds` (ms), by `device` or all, and per device. */
-  getUsage: (bounds: number[], device: MacAddr | null) => call<UsageReport>("get_usage", { bounds, device }),
+  /** Data use between each two neighbouring `bounds` (ms), by `device` or all, and per device (in each stretch too with `byDevice`). */
+  getUsage: (bounds: number[], device: MacAddr | null, byDevice = false) => call<UsageReport>("get_usage", { bounds, device, byDevice }),
+  /** Saves an export (CSV text) in the Downloads folder; returns where it went. */
+  saveExport: (name: string, text: string) => call<string>("save_export", { name, text }),
+  /** Shows the export saved last in the file manager. */
+  showExport: () => call<void>("show_export"),
   /** Starts a device's data allowance over now. */
   resetQuota: (mac: MacAddr) => call<void>("reset_quota", { mac }),
   /** Gives a device `mb` more megabytes in this period of its allowance. */

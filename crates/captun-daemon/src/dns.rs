@@ -65,6 +65,8 @@ impl DnsRouter for Router {
             policy.hits().lookup(rule, now_millis());
         }
         let upstream = policy.dns_upstream_for(&mac).to_owned();
+        // Its backup while it is down, as for connections.
+        let egress = hub.egress_in_use(&egress);
         let outbound = hub.outbounds().get(&egress)?.clone();
         let system_fallback =
             matches!(hub.config().egress(&egress).map(|e| &e.kind), Some(EgressKind::Direct { interface: None }));

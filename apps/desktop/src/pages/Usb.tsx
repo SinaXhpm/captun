@@ -195,7 +195,9 @@ export function useUsb(): ShareMode {
     action: { label: error ? "Try again" : "Start", hint: ADMIN_PROMPT.before, run: () => void start() },
     status: error ? "The phone did not get online" : statusLine,
     detail: error ? (
-      <span className="hero-problem">{error}</span>
+      <span className="hero-problem" title={error}>
+        {error}
+      </span>
     ) : (devices?.length ?? 0) > 1 ? (
       <select aria-label="Phone" value={phone?.serial ?? ""} onChange={(e) => setPicked(e.target.value)}>
         {devices?.map((d) => (

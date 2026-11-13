@@ -20,7 +20,7 @@ use captun_core::{
     config::{QuotaPeriod, Weekday},
 };
 use captun_engine::CounterSnapshot;
-use captun_ipc::{DeviceUsage, ErrorCode, IpcError, QuotaUse, UsageBytes, UsageReport};
+use captun_ipc::{DeviceSeries, DeviceUsage, ErrorCode, IpcError, QuotaUse, UsageBytes, UsageReport};
 use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, TimeZone, Timelike};
 use serde::{Deserialize, Serialize};
 use tokio::time::{MissedTickBehavior, interval};
@@ -63,7 +63,19 @@ pub(crate) async fn run(hub: Arc<Hub>) {
         if readings.is_multiple_of(SHOW_EVERY) {
             hub.show_allowances();
         }
+        // A pause that ended lets its device back in within moments.
+        hub.check_pauses();
     }
+}
+
+/// The devices `config` has paused at `now_ms`: their pause has not ended.
+pub(crate) fn paused_at(config: &Config, now_ms: i64) -> std::collections::HashSet<MacAddr> {
+    config
+        .clients
+        .iter()
+        .filter(|p| p.paused_until_ms.is_some_and(|until| i64::try_from(until).is_ok_and(|until| until > now_ms)))
+        .map(|p| p.mac)
+        .collect()
 }
 
 /// Now, in ms since the epoch.
@@ -435,14 +447,16 @@ pub(crate) struct Sources {
 impl Sources {
     /// What was used between each two neighbouring `bounds` (ms since the
     /// epoch, rising), by `device` or by all, and by each device over the
-    /// whole span: an hour counts where it starts. Reads the days' files.
-    pub(crate) fn report<Tz: TimeZone>(self, tz: &Tz, bounds: &[i64], device: Option<MacAddr>) -> UsageReport {
+    /// whole span (and, with `by_device`, in each stretch): an hour counts
+    /// where it starts. Reads the days' files.
+    pub(crate) fn report<Tz: TimeZone>(self, tz: &Tz, bounds: &[i64], device: Option<MacAddr>, by_device: bool) -> UsageReport {
         let (Some(&first), Some(&end)) = (bounds.first(), bounds.last()) else { return UsageReport::default() };
         if bounds.len() < 2 || bounds.windows(2).any(|w| w[0] >= w[1]) {
             return UsageReport::default();
         }
         let mut buckets = vec![Bytes::default(); bounds.len() - 1];
         let mut devices: HashMap<MacAddr, Bytes> = HashMap::new();
+        let mut series: HashMap<MacAddr, Vec<Bytes>> = HashMap::new();
         let (Some(first_day), Some(last_day)) = (local(tz, first).map(|t| t.date_naive()), local(tz, end - 1).map(|t| t.date_naive())) else {
             return UsageReport::default();
         };
@@ -461,6 +475,9 @@ impl Sources {
                     }
                     buckets[index].add(bytes);
                     devices.entry(*mac).or_default().add(bytes);
+                    if by_device {
+                        series.entry(*mac).or_insert_with(|| vec![Bytes::default(); bounds.len() - 1])[index].add(bytes);
+                    }
                 }
             }
             let Some(next) = day.succ_opt() else { break };
@@ -475,7 +492,11 @@ impl Sources {
             .or(self.today.as_ref().map(|(day, _)| *day))
             .map(|day| day_start(tz, day))
             .and_then(|ms| u64::try_from(ms).ok());
-        UsageReport { buckets: buckets.into_iter().map(|b| UsageBytes { down: b.0, up: b.1 }).collect(), devices, kept_since_ms }
+        let to_bytes = |b: Bytes| UsageBytes { down: b.0, up: b.1 };
+        let mut series: Vec<DeviceSeries> =
+            series.into_iter().map(|(mac, buckets)| DeviceSeries { mac, buckets: buckets.into_iter().map(to_bytes).collect() }).collect();
+        series.sort_unstable_by_key(|s| s.mac);
+        UsageReport { buckets: buckets.into_iter().map(to_bytes).collect(), devices, kept_since_ms, series }
     }
 }
 
@@ -545,6 +566,18 @@ impl Hub {
         }
     }
 
+    /// Lets the devices whose pause ended back in: the rules are put in
+    /// again without them, and the app is told.
+    pub(crate) fn check_pauses(&self) {
+        let now = paused_at(&self.config(), now_ms());
+        if *lock(&self.paused_now) == now {
+            return;
+        }
+        info!("a device's pause ended");
+        self.refresh_policy();
+        self.broadcast_clients();
+    }
+
     /// How `mac`'s allowance stands now, for the device list.
     pub(crate) fn quota_use(&self, config: &Config, mac: &MacAddr) -> Option<QuotaUse> {
         lock(&self.usage).quota_use(config, mac, &Local, now_ms())
@@ -552,7 +585,7 @@ impl Hub {
 
     /// What was used between each two neighbouring `bounds`, by `device` or
     /// by all, and by each device over the whole span.
-    pub(crate) async fn usage_report(&self, bounds: Vec<u64>, device: Option<MacAddr>) -> Result<UsageReport, IpcError> {
+    pub(crate) async fn usage_report(&self, bounds: Vec<u64>, device: Option<MacAddr>, by_device: bool) -> Result<UsageReport, IpcError> {
         let bad = |why: &str| IpcError::new(ErrorCode::BadRequest, why.to_string());
         if bounds.len() < 2 || bounds.len() > MAX_BOUNDS {
             return Err(bad("ask about between 1 and 1,999 stretches of time"));
@@ -567,7 +600,7 @@ impl Hub {
             return Err(bad("ask about at most 400 days at a time"));
         }
         let sources = lock(&self.usage).sources();
-        tokio::task::spawn_blocking(move || sources.report(&Local, &bounds, device))
+        tokio::task::spawn_blocking(move || sources.report(&Local, &bounds, device, by_device))
             .await
             .map_err(|e| IpcError::new(ErrorCode::Internal, format!("reading the data use failed: {e}")))
     }
@@ -806,17 +839,22 @@ mod tests {
         assert!(day_file(&dir, NaiveDate::from_ymd_opt(2026, 11, 12).unwrap()).exists());
 
         let bounds = [at(&tz, 12, 0, 0), at(&tz, 13, 0, 0), at(&tz, 14, 0, 0)];
-        let report = usage.sources().report(&tz, &bounds, None);
+        let report = usage.sources().report(&tz, &bounds, None, true);
         assert_eq!(report.buckets, [UsageBytes { down: 101, up: 11 }, UsageBytes { down: 250, up: 0 }]);
         assert_eq!(report.devices[0], DeviceUsage { mac: mac(1), down: 300, up: 10 });
         assert_eq!(report.devices[1], DeviceUsage { mac: mac(2), down: 51, up: 1 });
         assert_eq!(report.kept_since_ms, Some(bounds[0] as u64));
+        assert_eq!(report.series.len(), 2, "each device in each stretch");
+        assert_eq!(report.series[0].mac, mac(1));
+        assert_eq!(report.series[0].buckets, [UsageBytes { down: 100, up: 10 }, UsageBytes { down: 200, up: 0 }]);
+        assert_eq!(report.series[1].buckets, [UsageBytes { down: 1, up: 1 }, UsageBytes { down: 50, up: 0 }]);
 
-        let one = usage.sources().report(&tz, &bounds[..2], Some(mac(2)));
+        let one = usage.sources().report(&tz, &bounds[..2], Some(mac(2)), false);
         assert_eq!(one.buckets, [UsageBytes { down: 1, up: 1 }]);
         assert_eq!(one.devices.len(), 1);
+        assert!(one.series.is_empty(), "not asked for");
         // Bounds that do not rise ask nothing.
-        assert_eq!(usage.sources().report(&tz, &[bounds[1], bounds[0]], None), UsageReport::default());
+        assert_eq!(usage.sources().report(&tz, &[bounds[1], bounds[0]], None, false), UsageReport::default());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -863,6 +901,28 @@ mod tests {
         // A device with no allowance has none to give more of.
         assert!(hub.add_quota(mac(2), 5).is_err());
         assert!(hub.add_quota(mac(1), 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_paused_device_is_held_until_its_pause_ends_then_let_back_in() {
+        use captun_policy::Admission;
+        let mut config = Config::default();
+        config.client_mut(mac(1)).state = captun_core::ClientState::Approved;
+        let until = now_ms() + 1_500;
+        config.client_mut(mac(1)).paused_until_ms = Some(until as u64);
+        let (events, _rx) = tokio::sync::broadcast::channel(16);
+        let hub = Hub::new(None, config, captun_platform::default_backend(), events, None);
+        // The rules a hub starts with come before it counts pauses: put them in.
+        hub.refresh_policy();
+        assert_eq!(hub.policy().admission(&mac(1)), Admission::Paused);
+        let shown = hub.client_views().into_iter().find(|c| c.mac == mac(1)).unwrap();
+        assert_eq!(shown.paused_until_ms, Some(until as u64));
+        hub.check_pauses();
+        assert_eq!(hub.policy().admission(&mac(1)), Admission::Paused, "not over yet");
+        tokio::time::sleep(std::time::Duration::from_millis(1_700)).await;
+        hub.check_pauses();
+        assert_eq!(hub.policy().admission(&mac(1)), Admission::Allowed, "let back in once it ended");
+        assert_eq!(hub.client_views().into_iter().find(|c| c.mac == mac(1)).unwrap().paused_until_ms, None);
     }
 
     #[test]
