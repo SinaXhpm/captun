@@ -1,4 +1,4 @@
-import type { ClientProfile, ClientView, Config, EgressConfig, EgressType, InterfaceInfo, InterfaceKind, RuleAction, UdpPolicy } from "./types";
+import type { ClientProfile, ClientState, ClientView, Config, EgressConfig, EgressType, InterfaceInfo, InterfaceKind, RuleAction, UdpPolicy } from "./types";
 
 // The config calls a way out to the internet an "egress"; the GUI says
 // "outbound", a client is a "device" and the access network "cable sharing".
@@ -261,4 +261,13 @@ export function enableAdapterEgress(draft: Config, adapter: string): string {
   const id = newEgressId(draft, adapter);
   draft.egress.push({ id, name: adapter, type: "direct", interface: adapter });
   return id;
+}
+
+/**
+ * A new device that waits to be allowed. Only while new devices have to be
+ * ("Ask before new devices get internet"); otherwise a new device is online
+ * like any other, as the service lets it through.
+ */
+export function isWaiting(c: { state: ClientState }, config: Config | null | undefined): boolean {
+  return c.state === "pending" && (config?.network.quarantine_new_clients ?? true);
 }

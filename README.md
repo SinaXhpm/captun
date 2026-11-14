@@ -112,6 +112,25 @@ network adapter and policy routing. The full design is in
 macOS code builds but has not run on a Mac yet. Details:
 [Platform status](docs/ARCHITECTURE.md#platform-status).
 
+### Managing Captun from a browser
+
+On a computer with a desktop, Captun is an app. On one without (a server, a
+Raspberry Pi with a 64-bit system, a mini PC), install the **captun-server**
+package instead (`.deb` or `.rpm`, for x86-64 or ARM64): it runs Captun as
+system services that start with the computer, managed from any browser at
+`https://<the computer's address>:7373`. The page is the app's own.
+
+Set its admin password first, either on the computer itself:
+
+```bash
+sudo -u captun captun-web --data-dir /var/lib/captun-web --set-password
+```
+
+or by opening the page from the computer itself, which may set the first
+password: over SSH, `ssh -L 7373:127.0.0.1:7373 <computer>` and then open
+`https://localhost:7373`. The certificate is one Captun made itself, so the
+browser asks to trust it the first time.
+
 ## Build from source
 
 You need Rust (stable; MSVC on Windows), Node.js 20 or newer and a C compiler

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Ban, Check, Pause, Pencil, Play, Search, Trash2, Users } from "lucide-react";
 import { api } from "../api";
-import { deviceAddress, deviceName, egressLabel, egressName, profileFor, usableEgresses } from "../configUtils";
+import { deviceAddress, deviceName, egressLabel, egressName, isWaiting, profileFor, usableEgresses } from "../configUtils";
 import { AddressChip } from "../components/AddressChip";
 import { QuotaRows, SpeedRows, describeAmount, describeQuota, describeUse, formToQuota, formToSpeed, quotaToForm, speedToForm } from "../components/Limits";
 import { Empty, EmptyState, Pill, Toggle } from "../components/Form";
@@ -39,7 +39,7 @@ export function Clients() {
     return clients
       .filter((c) => {
         if (filter === "online" && !c.online) return false;
-        if (filter === "pending" && c.state !== "pending") return false;
+        if (filter === "pending" && !isWaiting(c, config)) return false;
         if (filter === "blocked" && c.state !== "blocked") return false;
         if (!q) return true;
         return [deviceName(c), c.hostname ?? "", c.mac, ...c.addrs].some((s) => s.toLowerCase().includes(q));
@@ -47,10 +47,10 @@ export function Clients() {
       .sort(
         (a, b) =>
           Number(b.online) - Number(a.online) ||
-          Number(b.state === "pending") - Number(a.state === "pending") ||
+          Number(isWaiting(b, config)) - Number(isWaiting(a, config)) ||
           deviceName(a).localeCompare(deviceName(b)),
       );
-  }, [clients, filter, query]);
+  }, [clients, filter, query, config]);
 
   if (!connected) {
     return (
@@ -113,7 +113,7 @@ export function Clients() {
                 <div className="device-body">
                   <div className="cell-main">
                     {deviceName(c)}
-                    {c.state !== "approved" && <Pill tone={STATE_TONE[c.state]}>{STATE_LABEL[c.state]}</Pill>}
+                    {(c.state === "blocked" || isWaiting(c, config)) && <Pill tone={STATE_TONE[c.state]}>{STATE_LABEL[c.state]}</Pill>}
                     {(c.limit?.down_kbps != null || c.limit?.up_kbps != null) && (
                       <span className="tag" title={`Speed limit: down ${formatKbps(c.limit?.down_kbps)}, up ${formatKbps(c.limit?.up_kbps)}`}>
                         speed limit
@@ -152,7 +152,7 @@ export function Clients() {
                 </div>
                 {c.online && <DeviceRate mac={c.mac} listed={c.traffic} />}
                 <div className="row-actions">
-                  {c.state === "pending" && (
+                  {isWaiting(c, config) && (
                     <button className="button button-primary" onClick={() => setState(c, "approved")}>
                       <Check size={14} aria-hidden="true" /> Allow
                     </button>

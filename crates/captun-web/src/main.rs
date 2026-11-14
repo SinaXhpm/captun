@@ -46,17 +46,32 @@ struct Args {
     /// tracing filter, e.g. `info` or `captun_web=debug,info`.
     #[arg(long, default_value = "info")]
     log_level: String,
+    /// Set the admin password from one line on standard input, then exit:
+    /// for a computer reached over SSH. A running web version takes it at
+    /// once and signs everyone out. Run it as the web version's account.
+    #[arg(long)]
+    set_password: bool,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let filter = tracing_subscriber::EnvFilter::try_new(&args.log_level).unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    // Plain lines for the journal; colours only on a terminal.
+    let colour = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    tracing_subscriber::fmt().with_env_filter(filter).with_ansi(colour).init();
 
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
     std::fs::create_dir_all(&data_dir).with_context(|| format!("cannot make {}", data_dir.display()))?;
     let auth = Arc::new(auth::Auth::load(&data_dir).with_context(|| format!("cannot read the admin password in {}", data_dir.display()))?);
+    if args.set_password {
+        eprintln!("Type the new admin password for Captun's web version and press Enter (it shows as you type):");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).context("cannot read the password")?;
+        auth.set(line.trim_end_matches(['\r', '\n'])).map_err(|e| anyhow::anyhow!("{e}"))?;
+        eprintln!("Admin password set. Everyone signed in has to sign in again.");
+        return Ok(());
+    }
     // For a computer with no browser of its own (a router's container): the
     // first password, from the environment. It never replaces one set since.
     if let Ok(password) = std::env::var("CAPTUN_WEB_PASSWORD") {

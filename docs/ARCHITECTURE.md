@@ -951,6 +951,17 @@ browser, and the window buttons are not drawn.
 - **Settings.** With the native app keeping them, a change made in the
   browser reaches the service, whose `ConfigChanged` makes the app save it.
   Without the app the service keeps them in its own file (`--config`).
+- **On a Linux computer without a desktop** the `captun-server` package
+  (`packaging/linux/build-server.sh`: `.deb` and `.rpm`, x86-64 and ARM64,
+  no window libraries) installs two systemd units. `captun.service` runs the
+  service as root with its settings in `/etc/captun` (`--config`) and hands
+  its per-run key to the `captun` account the package makes;
+  `captun-web.service` runs the web version as that account on
+  `0.0.0.0:7373`, its state in `/var/lib/captun-web`, with no capabilities, a
+  read-only system, and no new privileges. The first password is set from
+  the computer itself (an SSH tunnel counts) or with `captun-web
+  --set-password`, which a running web version notices: its hash file is
+  read again when it changes, and a new hash signs everyone out.
 - **In a RouterOS container** the image's start script runs the service and
   then `captun-web --listen 0.0.0.0:7373 --data-dir /etc/captun/web`, and
   stops both when either stops; `/etc/captun` is mounted from the router's

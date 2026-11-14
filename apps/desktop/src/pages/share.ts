@@ -7,7 +7,7 @@ import type { PowerPhase } from "../components/PowerButton";
  * button's state and action, a status line, and whatever else it needs.
  */
 export interface ShareMode {
-  id: "wifi" | "usb";
+  id: "wifi" | "usb" | "cable";
   label: string;
   icon: ComponentType<LucideProps>;
   phase: PowerPhase;

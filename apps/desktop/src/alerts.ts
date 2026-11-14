@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { api, isWeb } from "./api";
-import { deviceName } from "./configUtils";
+import { deviceName, isWaiting } from "./configUtils";
 import { formatBytes, formatKbps } from "./format";
 import { useClients, useServiceCore } from "./service";
 import type { ClientView, Weekday } from "./types";
@@ -114,10 +114,10 @@ export function Alerts() {
       if (known.current.has(c.mac) || (!quiet && !c.online)) continue;
       known.current.add(c.mac);
       if (quiet || !prefs.newDevice) continue;
-      if (c.state === "pending") void notify("A new device is waiting", `${deviceName(c)} wants to get online. Allow it on the Devices page.`);
-      else if (c.state === "approved") void notify("A new device joined", `${deviceName(c)} is online through Captun.`);
+      if (isWaiting(c, config)) void notify("A new device is waiting", `${deviceName(c)} wants to get online. Allow it on the Devices page.`);
+      else if (c.state !== "blocked") void notify("A new device joined", `${deviceName(c)} is online through Captun.`);
     }
-  }, [clients, connected]);
+  }, [clients, connected, config]);
 
   useEffect(() => {
     if (!connected || !loadAlertPrefs().allowance) return;

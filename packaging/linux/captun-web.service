@@ -1,0 +1,44 @@
+[Unit]
+Description=Captun web version: managing Captun from a browser
+Documentation=https://github.com/SinaXhpm/captun
+After=network-online.target captun.service
+Wants=network-online.target captun.service
+
+[Service]
+Type=simple
+# Without the service's rights: its own account, nothing written outside its
+# state folder. HTTPS on every address (plain HTTP only on loopback), port 7373.
+# The first admin password: open the page on this computer (an SSH tunnel to
+# localhost:7373 counts), or run `sudo -u captun captun-web --data-dir
+# /var/lib/captun-web --set-password`.
+User=captun
+Group=captun
+ExecStart=/usr/bin/captun-web --listen 0.0.0.0:7373 --data-dir /var/lib/captun-web --assets /usr/share/captun/web
+Restart=on-failure
+RestartSec=3
+StateDirectory=captun-web
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

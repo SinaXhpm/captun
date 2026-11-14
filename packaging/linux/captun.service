@@ -1,0 +1,21 @@
+[Unit]
+Description=Captun service: sharing this computer's internet with devices
+Documentation=https://github.com/SinaXhpm/captun
+After=network-online.target NetworkManager.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Keeps its settings in /etc/captun (readable by root alone) and hands its
+# per-run key to the web version's account, which manages it.
+ExecStart=/bin/sh -c 'exec /usr/bin/captun-daemon --config /etc/captun/captun.toml --owner-uid "$(id -u captun)"'
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+RuntimeDirectory=captun
+RuntimeDirectoryMode=0755
+ConfigurationDirectory=captun
+ConfigurationDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

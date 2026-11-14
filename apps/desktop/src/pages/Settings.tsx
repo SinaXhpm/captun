@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { type AlertPrefs, loadAlertPrefs, saveAlertPrefs } from "../alerts";
 import { Cable, CircleAlert, CircleCheck, Info, Pencil, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { adapterDetails, egressLabel, egressName, groupReferences, sameAdapter, sortAdapters, usableEgresses } from "../configUtils";
-import { api, errorMessage } from "../api";
+import { api, errorMessage, isWeb, web } from "../api";
 import { AddressChip } from "../components/AddressChip";
 import { QuotaRows, SpeedRows, describeAmount, describeQuota, formToQuota, formToSpeed, quotaToForm, speedToForm } from "../components/Limits";
 import { Row, Rows, Section } from "../components/Rows";
@@ -63,6 +63,7 @@ export function Settings() {
         <AllowanceSection key={JSON.stringify([config.network.device_quota ?? null, config.network.week_starts ?? "mon"])} config={config} />
       )}
       {section === "general" && <NotificationsSection />}
+      {section === "general" && isWeb && <WebPasswordSection />}
       {section === "access" && <LocalAccessSection key={JSON.stringify(config.network)} config={config} />}
       {section === "cable" && <AccessNetworkSection key={JSON.stringify(config.access_network)} config={config} />}
       {section === "groups" && <GroupsSection config={config} />}
@@ -276,6 +277,58 @@ function NotificationsSection() {
         />
         <Toggle label="Last week's use, once a week" checked={prefs.weekly} onChange={(weekly) => set({ weekly })} />
       </div>
+    </Card>
+  );
+}
+
+/**
+ * The web version's admin password, changed from a browser signed in with
+ * the current one. Everyone else signed in has to sign in again.
+ */
+function WebPasswordSection() {
+  const toast = useToast();
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [again, setAgain] = useState("");
+  const [busy, setBusy] = useState(false);
+  const short = next.length > 0 && [...next].length < 8;
+  const differ = again.length > 0 && again !== next;
+  const ready = current !== "" && next !== "" && !short && again === next;
+  const save = async () => {
+    setBusy(true);
+    try {
+      await web.changePassword(current, next);
+      toast.success("Admin password changed", "Everyone else signed in has to sign in again.");
+      setCurrent("");
+      setNext("");
+      setAgain("");
+    } catch (e) {
+      toast.error("Could not change the admin password", errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card
+      title="Admin password"
+      actions={
+        <button className="button button-primary" disabled={!ready || busy} onClick={() => void save()}>
+          Change
+        </button>
+      }
+    >
+      <p className="muted card-intro">What you sign in to Captun's web version with, from any browser.</p>
+      <Rows>
+        <Row label="Current password">
+          <input type="password" className="input-l" value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" />
+        </Row>
+        <Row label="New password" error={short ? "Use at least 8 characters." : null}>
+          <input type="password" className="input-l" value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" />
+        </Row>
+        <Row label="The same again" error={differ ? "The two are not the same." : null}>
+          <input type="password" className="input-l" value={again} onChange={(e) => setAgain(e.target.value)} autoComplete="new-password" />
+        </Row>
+      </Rows>
     </Card>
   );
 }

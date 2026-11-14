@@ -12,7 +12,7 @@ use std::{
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -37,7 +37,7 @@ const FREE_TRIES: u32 = 5;
 const MAX_WAIT: Duration = Duration::from_secs(300);
 const FILE: &str = "admin-password.json";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Stored {
     iterations: u32,
     salt: String,
@@ -79,7 +79,9 @@ impl std::fmt::Display for AuthError {
 #[derive(Debug)]
 pub(crate) struct Auth {
     path: PathBuf,
-    stored: Mutex<Option<Stored>>,
+    /// The hash as last read, and when its file was last changed: a password
+    /// set from the command line meanwhile is read again (see [`Auth::refresh`]).
+    stored: Mutex<(Option<Stored>, Option<SystemTime>)>,
     sessions: Mutex<HashMap<String, Session>>,
     failures: Mutex<HashMap<IpAddr, Failures>>,
     /// One password check at a time: each costs a good fraction of a second.
@@ -95,17 +97,11 @@ impl Auth {
     /// Reads the saved password hash from `dir`, if one was set.
     pub(crate) fn load(dir: &Path) -> io::Result<Self> {
         let path = dir.join(FILE);
-        let stored = match fs::read(&path) {
-            Ok(bytes) => Some(
-                serde_json::from_slice::<Stored>(&bytes)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display())))?,
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
+        let stored = read(&path)?;
+        let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
         Ok(Self {
             path,
-            stored: Mutex::new(stored),
+            stored: Mutex::new((stored, modified)),
             sessions: Mutex::default(),
             failures: Mutex::default(),
             checking: tokio::sync::Mutex::new(()),
@@ -115,7 +111,26 @@ impl Auth {
 
     /// Whether an admin password has been set yet.
     pub(crate) fn is_set(&self) -> bool {
-        lock(&self.stored).is_some()
+        self.refresh().is_some()
+    }
+
+    /// The hash, read again when its file changed since (`--set-password` run
+    /// while this program serves): a new password then signs everyone out.
+    fn refresh(&self) -> Option<Stored> {
+        let modified = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        let mut stored = lock(&self.stored);
+        if modified != stored.1 {
+            match read(&self.path) {
+                Ok(now) => {
+                    if now != stored.0 {
+                        lock(&self.sessions).clear();
+                    }
+                    *stored = (now, modified);
+                }
+                Err(e) => tracing::warn!("the admin password file cannot be read: {e}"),
+            }
+        }
+        stored.0.clone()
     }
 
     /// Sets the first password, unless one is set already. Returns whether it did.
@@ -142,7 +157,8 @@ impl Auth {
         pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA512, iterations(ITERATIONS), &salt, password.as_bytes(), &mut hash);
         let stored = Stored { iterations: ITERATIONS, salt: B64.encode(salt), hash: B64.encode(hash) };
         save(&self.path, &stored).map_err(AuthError::Io)?;
-        *lock(&self.stored) = Some(stored);
+        let modified = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        *lock(&self.stored) = (Some(stored), modified);
         lock(&self.sessions).clear();
         Ok(())
     }
@@ -153,7 +169,7 @@ impl Auth {
         if let Some(wait) = self.must_wait(from) {
             return Err(AuthError::Wait(wait));
         }
-        let Some(stored) = lock(&self.stored).clone() else { return Ok(false) };
+        let Some(stored) = self.refresh() else { return Ok(false) };
         let _one_at_a_time = self.checking.lock().await;
         let right = tokio::task::spawn_blocking(move || verify(&stored, &password)).await.unwrap_or(false);
         let mut failures = lock(&self.failures);
@@ -199,6 +215,7 @@ impl Auth {
 
     /// Whether `token` is a live session; using it keeps it alive.
     pub(crate) fn session(&self, token: &str) -> bool {
+        self.refresh();
         let now = Instant::now();
         let mut sessions = lock(&self.sessions);
         match sessions.get_mut(token) {
@@ -216,6 +233,16 @@ impl Auth {
 
     pub(crate) fn end_session(&self, token: &str) {
         lock(&self.sessions).remove(token);
+    }
+}
+
+fn read(path: &Path) -> io::Result<Option<Stored>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Stored>(&bytes)
+            .map(Some)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -297,6 +324,22 @@ mod tests {
         assert!(matches!(auth.check("correct horse battery".into(), from).await, Err(AuthError::Wait(_))), "even the right one waits");
         let other: IpAddr = "192.0.2.9".parse().unwrap();
         assert!(auth.check("correct horse battery".into(), other).await.unwrap(), "other addresses are not held");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_password_set_from_the_command_line_is_taken_at_once() {
+        let dir = temp_dir("cli");
+        let serving = Arc::new(Auth::load(&dir).unwrap());
+        serving.set("first password here").unwrap();
+        let session = serving.start_session().unwrap();
+        // Another run of the program, as `--set-password` is.
+        std::thread::sleep(Duration::from_millis(20));
+        Auth::load(&dir).unwrap().set("second password here").unwrap();
+        let from: IpAddr = "192.0.2.10".parse().unwrap();
+        assert!(serving.check("second password here".into(), from).await.unwrap(), "the new one works");
+        assert!(!serving.check("first password here".into(), from).await.unwrap(), "the old one no longer");
+        assert!(!serving.session(&session), "everyone signed out");
         fs::remove_dir_all(dir).unwrap();
     }
 

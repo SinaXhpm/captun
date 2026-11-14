@@ -15,7 +15,8 @@ import { AboutDialog } from "./components/AboutDialog";
 import { ConnectionBanner } from "./components/ConnectionBanner";
 import { WindowControls } from "./components/WindowControls";
 import { NavContext, type PageId } from "./nav";
-import { useClients, useServiceStatus } from "./service";
+import { isWaiting } from "./configUtils";
+import { useClients, useServiceCore, useServiceStatus } from "./service";
 import { PLATFORM } from "./system";
 import { Clients } from "./pages/Clients";
 import { Dns } from "./pages/Dns";
@@ -125,7 +126,8 @@ export function App() {
   const [about, setAbout] = useState(false);
   const clients = useClients();
   const status = useServiceStatus();
-  const pending = clients.filter((c) => c.online && c.state === "pending").length;
+  const { config } = useServiceCore();
+  const pending = clients.filter((c) => c.online && isWaiting(c, config)).length;
   const current = [...MAIN, ...MORE].find((p) => p.id === page) ?? MAIN[0];
   const View = current?.view ?? Home;
   // The same element on every redraw of the top bar, whose badge and status
