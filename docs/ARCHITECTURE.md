@@ -115,6 +115,8 @@ inspection.
 | `captun-daemon` | Wires everything together: the hub state, the monitor loop, DNS lifecycle, request handling, and log forwarding to the GUI. |
 | `apps/desktop` | Tauri 2 + React GUI with its own title bar, in one dark theme taken from the logo, a captain's bridge at night (a deep navy sea, brass for the helm and the accent, sailcloth-cream text, the Inter font shipped with the app, the faint lines of a sea chart behind the pages), in one fixed 640x540 window that cannot be resized: Home, made to fit it and never scrolling (the big wheel at the top, a Wi-Fi/USB switch, one line saying how many devices are connected and how many wait to be allowed, and two cards with the Wi-Fi name and password and the way devices go out), Devices, Usage, Outbound, and Rules, DNS and Settings under More. Notices about the connection float over the top of the page and can be closed. Devices show an icon for their kind and their maker, can be paused or given internet hours; outbounds show whether they work and can have a backup; Usage saves CSV files; Home has a QR code to join the Wi-Fi; desktop notifications tell of new devices, allowances and the week's use. Speed limits are typed and shown in KB/s (1 KB/s = 1,000 bytes a second = 8 kbit/s, exactly what the settings keep), with the same in MB/s beside the box; device and group dialogs put each setting on one line in two columns. The logo opens About: the version, links to captun.sinaxhpm.com and github.com/SinaXhpm/captun (only those pages and the repository's releases can be opened from the GUI), and an update check against that repository's latest GitHub release. The logo, the "network helm" (a ship's wheel drawn as a network: the hub is this computer, the spokes are links, the handles are devices), lives as SVG in `apps/desktop/src-tauri/icons/source/`, written by its `generate.mjs` (brass on a night-sea tile): a detailed master for 96 px and up, and hand-tuned drawings for 16–64 px that make up the small sizes of the Windows `.ico` and the title-bar logo. `npx tauri icon` builds the other platforms' icons from the rendered master. On Home the big button is a ship's wheel of dark brown wood: while sharing turns on or off it brightens to polished brass, gathers speed and turns once every 3 s; while sharing runs it takes on a touch of sea green and keeps a slow turn (18 s) that never stops. Both turns run even when the system asks for reduced motion (they say the app is at work, and that it is sharing); the wheel stops when the window is hidden, and every other animation is off under reduced motion. |
 
+| `crates/captun-web` | The web version: the same pages in any browser, served by a program of its own without the service's rights, which signs the user in and passes their requests to the service over the GUI's IPC. See *The web version* below. |
+
 ## Security principles
 
 - **Fail closed.** An egress whose interface is missing, or whose Xray
@@ -906,6 +908,57 @@ reset or "port unreachable"). This covers flows that reach it anyway, such as
 a phone on USB asking its proxy for this computer or for `localhost`. No device
 may ever reach this computer's loopback, whatever the settings: the packet
 parser drops such packets, and the dispatcher refuses them.
+
+## The web version
+
+`captun-web` serves the app's pages to a browser. Where there is a desktop
+it runs beside the native app, to manage Captun from another device; on a
+system without one (a server, a MikroTik router's container) it is how
+Captun is managed. The pages are the same build as the native app's:
+`api.ts` sends commands over Tauri inside the app's window and over HTTP in a
+browser (`isWeb`), and receives events from Tauri or from one server-sent
+event stream. Links open in a new tab, exports download through the
+browser, and the window buttons are not drawn.
+
+- **No rights of its own.** It is a separate program that connects to the
+  service like the native app does, with the per-run key the service writes
+  for its account, and answers the same commands by the same names
+  (`api.rs`, mirroring `commands.rs`). Starting or stopping the service and
+  saving files are not among them.
+- **Where it listens.** `--listen` (default `127.0.0.1:7373`): plain HTTP on a
+  loopback address, HTTPS on any other, with a self-signed certificate made
+  on first start for "localhost", the `--hostname`s and this computer's
+  addresses, and kept in the data folder (`--data-dir`) with its key
+  readable by the program's account only.
+- **Signing in.** One admin password, kept as a salted PBKDF2-HMAC-SHA512
+  hash (210,000 rounds) and checked one at a time; five wrong ones from an
+  address make it wait, twice as long each time, up to five minutes. Until
+  one is set, only a browser on this computer may set it, or the program
+  takes the first one from `CAPTUN_WEB_PASSWORD` (a router's container,
+  which has no browser of its own). Sessions are 256 random bits in a cookie
+  that is `HttpOnly`, `SameSite=Strict` and, over HTTPS, `Secure`; they end
+  after 12 hours unused or 7 days, at sign-out, and all at once when the
+  password changes, and their event streams end with them.
+- **Other websites.** Requests that change anything are POSTs carrying a
+  header no other site's page can send without asking (`x-captun-request`),
+  with this page's `Origin` when the browser sends one. The `Host` must be an
+  address, "localhost" or a `--hostname`, so a name another site points
+  here (DNS rebinding) gets 421. Pages are served with the native app's
+  content security policy, framing refused and no referrer; nothing outside
+  the built pages is ever served.
+- **Size.** Bodies are capped at 8 MB, headers must arrive within 15 s, and
+  at most 256 connections are open.
+- **Settings.** With the native app keeping them, a change made in the
+  browser reaches the service, whose `ConfigChanged` makes the app save it.
+  Without the app the service keeps them in its own file (`--config`).
+- **In a RouterOS container** the image's start script runs the service and
+  then `captun-web --listen 0.0.0.0:7373 --data-dir /etc/captun/web`, and
+  stops both when either stops; `/etc/captun` is mounted from the router's
+  disk, the first password comes from the container's environment, and the
+  router forwards a port to the container. There the container's one port
+  faces the devices and the router alike, so the device rules hold back the
+  devices' own addresses on it rather than everything arriving there
+  (`ReachConfig::also_way_out`): otherwise no one could reach the page.
 
 ## VPN links (Xray sidecar)
 

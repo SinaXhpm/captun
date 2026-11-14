@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { CircleCheck, Download, ExternalLink, Globe, Loader, RefreshCw } from "lucide-react";
-import { api, errorMessage } from "../api";
+import { CircleCheck, Download, ExternalLink, Globe, Loader, LogOut, RefreshCw } from "lucide-react";
+import { SIGNED_OUT, api, errorMessage, isWeb, web } from "../api";
 import { useServiceStatus } from "../service";
 import type { AppInfo, UpdateInfo } from "../types";
 import { Modal } from "./Modal";
@@ -110,10 +110,19 @@ export function AboutDialog({ onClose }: { onClose: () => void }) {
           </div>
         )}
 
-        <button className="button" disabled={check.state === "checking"} onClick={() => void runCheck()}>
-          {check.state === "checking" ? <Loader size={14} className="spin" aria-hidden="true" /> : <RefreshCw size={14} aria-hidden="true" />}
-          {check.state === "checking" ? "Checking…" : "Check for updates"}
-        </button>
+        {isWeb ? (
+          <button
+            className="button"
+            onClick={() => void web.logout().finally(() => window.dispatchEvent(new Event(SIGNED_OUT)))}
+          >
+            <LogOut size={14} aria-hidden="true" /> Sign out
+          </button>
+        ) : (
+          <button className="button" disabled={check.state === "checking"} onClick={() => void runCheck()}>
+            {check.state === "checking" ? <Loader size={14} className="spin" aria-hidden="true" /> : <RefreshCw size={14} aria-hidden="true" />}
+            {check.state === "checking" ? "Checking…" : "Check for updates"}
+          </button>
+        )}
         {result}
       </div>
     </Modal>

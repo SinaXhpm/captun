@@ -1,6 +1,5 @@
 import { useEffect, useRef } from "react";
-import type { UnlistenFn } from "@tauri-apps/api/event";
-import { onConnection, onIpcEvent } from "./api";
+import { onConnection, onIpcEvent, type Unlisten as UnlistenFn } from "./api";
 import type { ConnectionStatus, IpcEvent } from "./types";
 
 /**

@@ -1,6 +1,6 @@
 import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, CircleAlert, Download } from "lucide-react";
-import { api, errorMessage } from "../api";
+import { api, errorMessage, isWeb } from "../api";
 import { deviceName } from "../configUtils";
 import { Card, EmptyState } from "../components/Form";
 import { describeUse } from "../components/Limits";
@@ -209,7 +209,8 @@ export function Usage() {
       const what = kind === "totals" ? "per device" : span.hourly ? "per hour" : "per day";
       const path = await api.saveExport(`Captun usage${who} ${days} ${what}`, text);
       const file = path.split(/[\\/]/).pop() ?? path;
-      toast.success("Saved in Downloads", file, { label: "Show in folder", run: () => void api.showExport().catch(() => undefined) });
+      if (isWeb) toast.success("Downloaded", file);
+      else toast.success("Saved in Downloads", file, { label: "Show in folder", run: () => void api.showExport().catch(() => undefined) });
     } catch (e) {
       toast.error("Could not export the data use", errorMessage(e));
     }

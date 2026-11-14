@@ -3721,3 +3721,54 @@ input[type="radio"] {
   background-position: right 6px center;
   font-variant-numeric: tabular-nums;
 }
+
+/* ---- The web version: signing in, and a browser window of any size ---- */
+
+.gate {
+  display: grid;
+  place-items: center;
+  min-height: 100%;
+  padding: 24px 16px;
+  box-sizing: border-box;
+}
+
+.gate-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: min(380px, 100%);
+  padding: 28px 24px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-pop);
+}
+
+.gate-tile {
+  width: 72px;
+  height: 72px;
+}
+
+.gate-title {
+  margin: 0;
+  font: 700 var(--fs-xl) / 1.2 var(--font-display, var(--font));
+  letter-spacing: 0.02em;
+}
+
+.gate-text {
+  margin: 0;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.gate-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+
+.gate-form .button {
+  justify-content: center;
+}

@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { listen } from "@tauri-apps/api/event";
 import type {
   AdbDeviceInfo,
   AppInfo,
@@ -46,7 +46,39 @@ function isCommandError(value: unknown): value is CommandError {
   );
 }
 
+/**
+ * In a browser through Captun's web version (captun-web), not inside the
+ * native app's window: the same pages, with commands sent over HTTP.
+ */
+export const isWeb = typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window);
+
+export type Unlisten = () => void;
+
+/** Told when the web version answers that the session ended. */
+export const SIGNED_OUT = "captun-signed-out";
+
+/** A POST to the web version, with the header only Captun's own page sends. */
+async function webPost<T>(path: string, body?: unknown): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-captun-request": "1" },
+      body: JSON.stringify(body ?? {}),
+      credentials: "same-origin",
+    });
+  } catch {
+    throw new ApiError({ code: "transport", message: "Captun's web version cannot be reached." });
+  }
+  const answer: unknown = await response.json().catch(() => null);
+  if (response.ok) return answer as T;
+  if (response.status === 401) window.dispatchEvent(new Event(SIGNED_OUT));
+  if (isCommandError(answer)) throw new ApiError(answer);
+  throw new ApiError({ code: "internal", message: `Captun's web version answered ${response.status}.` });
+}
+
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (isWeb) return webPost<T>(`/api/call/${command}`, args);
   try {
     return await invoke<T>(command, args);
   } catch (e) {
@@ -54,6 +86,44 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
     throw new ApiError({ code: "internal", message: e instanceof Error ? e.message : String(e) });
   }
 }
+
+/** Saves `text` as `<name>.csv` through the browser's own download. */
+function download(name: string, text: string): string {
+  const file = `${name.replace(/[^\w .-]+/g, "").trim() || "captun-export"}.csv`;
+  const url = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = file;
+  link.rel = "noopener";
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  return file;
+}
+
+/** Signing in to the web version (not used inside the native app). */
+export interface WebSession {
+  signed_in: boolean;
+  /** No admin password yet. */
+  setup_needed: boolean;
+  /** This browser runs on the computer Captun runs on, which may set the first password. */
+  can_set_up: boolean;
+  min_password: number;
+  version: string;
+}
+
+export const web = {
+  session: async (): Promise<WebSession> => {
+    const response = await fetch("/api/session", { credentials: "same-origin" }).catch(() => null);
+    if (!response?.ok) throw new ApiError({ code: "transport", message: "Captun's web version cannot be reached." });
+    return (await response.json()) as WebSession;
+  },
+  login: (password: string) => webPost<{ signed_in: boolean }>("/api/login", { password }),
+  setUp: (password: string) => webPost<{ signed_in: boolean }>("/api/setup", { password }),
+  logout: () => webPost<{ signed_in: boolean }>("/api/logout"),
+  changePassword: (current: string, password: string) => webPost<{ signed_in: boolean }>("/api/password", { current, password }),
+};
 
 export function errorMessage(e: unknown): string {
   const message = e instanceof Error ? e.message : String(e);
@@ -71,7 +141,8 @@ export const api = {
   hotspotSupport: () => call<HotspotSupport>("hotspot_support"),
   describeLink: (link: string) => call<LinkSummary>("describe_link", { link }),
   appInfo: () => call<AppInfo>("app_info"),
-  openLink: (url: string) => call<void>("open_link", { url }),
+  openLink: (url: string) =>
+    isWeb ? Promise.resolve(void window.open(url, "_blank", "noopener,noreferrer")) : call<void>("open_link", { url }),
   checkUpdate: () => call<UpdateInfo>("check_update"),
   startAccessNetwork: () => call<void>("start_access_network"),
   stopAccessNetwork: () => call<void>("stop_access_network"),
@@ -105,19 +176,63 @@ export const api = {
   /** Data use between each two neighbouring `bounds` (ms), by `device` or all, and per device (in each stretch too with `byDevice`). */
   getUsage: (bounds: number[], device: MacAddr | null, byDevice = false) => call<UsageReport>("get_usage", { bounds, device, byDevice }),
   /** Saves an export (CSV text) in the Downloads folder; returns where it went. */
-  saveExport: (name: string, text: string) => call<string>("save_export", { name, text }),
-  /** Shows the export saved last in the file manager. */
-  showExport: () => call<void>("show_export"),
+  saveExport: (name: string, text: string) => (isWeb ? Promise.resolve(download(name, text)) : call<string>("save_export", { name, text })),
+  /** Shows the export saved last in the file manager (the browser shows its own downloads). */
+  showExport: () => (isWeb ? Promise.resolve() : call<void>("show_export")),
   /** Starts a device's data allowance over now. */
   resetQuota: (mac: MacAddr) => call<void>("reset_quota", { mac }),
   /** Gives a device `mb` more megabytes in this period of its allowance. */
   addQuota: (mac: MacAddr, mb: number) => call<void>("add_quota", { mac, mb }),
 };
 
-export function onConnection(handler: (status: ConnectionStatus) => void): Promise<UnlistenFn> {
+// ---- Events: Tauri's in the native app, one event stream in a browser ----
+
+const webHandlers = {
+  connection: new Set<(status: ConnectionStatus) => void>(),
+  ipc: new Set<(event: IpcEvent) => void>(),
+};
+let stream: EventSource | null = null;
+
+function openStream() {
+  if (stream || (webHandlers.connection.size === 0 && webHandlers.ipc.size === 0)) return;
+  const source = new EventSource("/api/events");
+  stream = source;
+  source.addEventListener("connection", (e) => {
+    const status = JSON.parse((e as MessageEvent<string>).data) as ConnectionStatus;
+    webHandlers.connection.forEach((h) => h(status));
+  });
+  source.addEventListener("ipc", (e) => {
+    const event = JSON.parse((e as MessageEvent<string>).data) as IpcEvent;
+    webHandlers.ipc.forEach((h) => h(event));
+  });
+  source.onerror = () => {
+    // The browser tries again by itself while the web version is away; a
+    // refusal (the session ended) closes the stream for good.
+    if (source.readyState !== EventSource.CLOSED) return;
+    stream = null;
+    window.dispatchEvent(new Event(SIGNED_OUT));
+  };
+}
+
+/** Opens the event stream again, after signing in. */
+export function reopenEvents(): void {
+  stream?.close();
+  stream = null;
+  openStream();
+}
+
+function webListen<T>(set: Set<(payload: T) => void>, handler: (payload: T) => void): Promise<Unlisten> {
+  set.add(handler);
+  openStream();
+  return Promise.resolve(() => void set.delete(handler));
+}
+
+export function onConnection(handler: (status: ConnectionStatus) => void): Promise<Unlisten> {
+  if (isWeb) return webListen(webHandlers.connection, handler);
   return listen<ConnectionStatus>("connection", (e) => handler(e.payload));
 }
 
-export function onIpcEvent(handler: (event: IpcEvent) => void): Promise<UnlistenFn> {
+export function onIpcEvent(handler: (event: IpcEvent) => void): Promise<Unlisten> {
+  if (isWeb) return webListen(webHandlers.ipc, handler);
   return listen<IpcEvent>("ipc-event", (e) => handler(e.payload));
 }

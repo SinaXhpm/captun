@@ -56,7 +56,10 @@ pub(crate) fn desired<K: Copy>(networks: &[SharedNetwork<K>], reach: LocalReach,
                 !net.interface.is_empty()
                     && (i.name.eq_ignore_ascii_case(&net.interface) || i.system_name.eq_ignore_ascii_case(&net.interface))
             };
-            let if_index = ifaces.iter().find(named).map(|i| i.index);
+            let adapter = ifaces.iter().find(named);
+            let if_index = adapter.map(|i| i.index);
+            // The port also leads elsewhere (a router's container has no other).
+            let also_way_out = adapter.is_some_and(|i| i.default_route || i.ipv4.iter().any(|a| !net.subnet.contains(a)));
             let config = ReachConfig {
                 interface: net.interface.clone(),
                 if_index,
@@ -64,6 +67,7 @@ pub(crate) fn desired<K: Copy>(networks: &[SharedNetwork<K>], reach: LocalReach,
                 gateway: net.gateway,
                 own_addresses: if reach.this_computer { Vec::new() } else { own.clone() },
                 reach,
+                also_way_out,
             };
             (net.key, config)
         })

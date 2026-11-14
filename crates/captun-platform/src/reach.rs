@@ -53,6 +53,14 @@ pub struct ReachConfig {
     /// This computer's IPv4 addresses on every adapter (loopback aside).
     pub own_addresses: Vec<Ipv4Addr>,
     pub reach: LocalReach,
+    /// The port also leads elsewhere: it has an address outside the devices'
+    /// network or carries the default route, as the one port of a container
+    /// on a router does. The rules then hold back the devices' own addresses
+    /// on it rather than everything arriving there, which would shut this
+    /// computer's managers out too. (Devices sharing a network with the
+    /// router can always address the router itself: keeping them apart needs
+    /// a network of their own, a bridge or VLAN.)
+    pub also_way_out: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -428,6 +436,16 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
     let reach = config.reach;
     let privates: Vec<String> = private_nets().map(|net| net.to_string()).collect();
     let (mut apply, mut cleanup) = (Vec::new(), Vec::new());
+    // What arrives on the port, or where it also leads elsewhere, what the
+    // devices send from their own addresses.
+    let hook = |action: &'static str, base: &'static str, chain: &str| -> Vec<String> {
+        let mut args = vec![action.to_string(), base.to_string(), "-i".into(), dev.to_string()];
+        if config.also_way_out {
+            args.extend(["-s".to_string(), subnet.clone()]);
+        }
+        args.extend(["-j".to_string(), chain.to_string()]);
+        args
+    };
 
     if !reach.this_computer || !reach.home_network {
         let input = chain("IN", config.subnet);
@@ -452,8 +470,8 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
                 apply.push(rule(&["-d", net, "-j", "DROP"]));
             }
         }
-        apply.push(argv("iptables", &["-I", "INPUT", "-i", dev, "-j", &input]));
-        cleanup.push(argv("iptables", &["-D", "INPUT", "-i", dev, "-j", &input]));
+        apply.push(("iptables".to_owned(), hook("-I", "INPUT", &input)));
+        cleanup.push(("iptables".to_owned(), hook("-D", "INPUT", &input)));
         cleanup.push(argv("iptables", &["-F", &input]));
         cleanup.push(argv("iptables", &["-X", &input]));
     }
@@ -481,8 +499,8 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
                 apply.push(rule(&["-d", net, "-j", "DROP"]));
             }
         }
-        apply.push(argv("iptables", &["-I", "FORWARD", "-i", dev, "-j", &forward]));
-        cleanup.push(argv("iptables", &["-D", "FORWARD", "-i", dev, "-j", &forward]));
+        apply.push(("iptables".to_owned(), hook("-I", "FORWARD", &forward)));
+        cleanup.push(("iptables".to_owned(), hook("-D", "FORWARD", &forward)));
         cleanup.push(argv("iptables", &["-F", &forward]));
         cleanup.push(argv("iptables", &["-X", &forward]));
     }
@@ -501,7 +519,10 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
     };
     apply6.push(argv("ip6tables", &["-N", &input]));
     apply6.extend(ROUTER_MESSAGES.map(|kind| icmpv6(kind, "DROP")));
-    if !reach.this_computer {
+    // Where the port also leads elsewhere, IPv6 from the devices cannot be
+    // told from the router's (they get no IPv6 addresses of Captun's):
+    // only the router messages are held there.
+    if !reach.this_computer && !config.also_way_out {
         // After the router messages, which are never let through.
         apply6.push(rule(&ESTABLISHED));
         // What finding neighbours needs, and DHCPv6 and DNS where the system
@@ -568,6 +589,7 @@ mod tests {
             gateway: Ipv4Addr::new(192, 168, 137, 1),
             own_addresses: vec![Ipv4Addr::new(192, 168, 1, 50), Ipv4Addr::new(192, 168, 137, 1)],
             reach: LocalReach { this_computer, each_other, home_network },
+            also_way_out: false,
         }
     }
 
@@ -767,6 +789,25 @@ mod tests {
             let drops_all = rules6.iter().any(|r| r == "-A CAPTUN-IN6-192-168-137-0 -j DROP");
             assert_eq!(established.is_some(), drops_all, "IPv6 replies let in exactly when the rest is held: {rules6:?}");
         }
+    }
+
+    /// A container's one port on a router: the managers of this computer
+    /// come in on it too, so the devices are held back by their addresses.
+    #[test]
+    fn linux_holds_back_the_devices_by_their_addresses_on_a_port_that_also_leads_elsewhere() {
+        let mut one_port = config(false, false, false);
+        one_port.also_way_out = true;
+        let ((apply, cleanup), (apply6, _)) = linux_steps(&one_port);
+        let rules: Vec<String> = apply.iter().map(|(_, a)| a.join(" ")).collect();
+        assert!(rules.contains(&"-I INPUT -i wlan0 -s 192.168.137.0/24 -j CAPTUN-IN-192-168-137-0".to_string()), "{rules:?}");
+        assert!(rules.contains(&"-I FORWARD -i wlan0 -s 192.168.137.0/24 -j CAPTUN-FWD-192-168-137-0".to_string()), "{rules:?}");
+        assert_eq!(cleanup[0].1, ["-D", "INPUT", "-i", "wlan0", "-s", "192.168.137.0/24", "-j", "CAPTUN-IN-192-168-137-0"], "lifted as put in");
+        let rules6: Vec<String> = apply6.iter().map(|(_, a)| a.join(" ")).collect();
+        assert!(rules6.iter().any(|r| r.contains("--icmpv6-type 134 -j DROP")), "router messages still held: {rules6:?}");
+        assert!(!rules6.iter().any(|r| r == "-A CAPTUN-IN6-192-168-137-0 -j DROP"), "not all IPv6 on the port: {rules6:?}");
+        // A port that only the devices use stays held as a whole.
+        let ((apply, _), _) = linux_steps(&config(false, false, false));
+        assert!(apply.iter().any(|(_, a)| a.join(" ") == "-I INPUT -i wlan0 -j CAPTUN-IN-192-168-137-0"));
     }
 
     #[test]

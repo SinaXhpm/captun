@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { ToastProvider } from "./components/Toast";
+import { WebGate } from "./components/WebGate";
 import { pauseAnimationsWhileHidden } from "./motion";
 import { ServiceProvider } from "./service";
 // Inter, with its optical sizes: one smooth face for all text, shipped with
@@ -16,9 +17,11 @@ if (root) {
   createRoot(root).render(
     <StrictMode>
       <ToastProvider>
-        <ServiceProvider>
-          <App />
-        </ServiceProvider>
+        <WebGate>
+          <ServiceProvider>
+            <App />
+          </ServiceProvider>
+        </WebGate>
       </ToastProvider>
     </StrictMode>,
   );

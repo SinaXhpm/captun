@@ -29,6 +29,9 @@ aho-corasick = "1.1"
 anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 # gzip for list downloads; the pure-Rust backend.
