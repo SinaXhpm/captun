@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  Windows · Linux · macOS (in progress) — written in Rust, with a Tauri desktop app
+  Windows · Linux · macOS (in progress) — a desktop app, and a web version for servers and phones. Written in Rust.
 </p>
 
 ---
@@ -21,10 +21,49 @@ laptops, smart TVs and game consoles connect to it, and you steer every
 device: straight to the internet, through a VPN, or through a proxy, with your
 own rules, ad and tracker blocking, and speed limits. You can also share
 your computer's internet with an Android phone over a USB cable, without
-root and without installing any app on the phone.
+root and without installing any app on the phone. On a server or a Raspberry
+Pi with no screen, Captun runs as a service that you manage from any browser,
+your phone's included.
 
 > **Status:** under active development. There is no release yet; you can build
 > it from source (see [Build from source](#build-from-source)).
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/home.png" alt="Home: the big wheel that starts and stops sharing, the way to share (Wi-Fi hotspot, USB to phone or cable), the Wi-Fi name and password, and the way devices go out">
+      <p align="center"><b>Home</b>: start sharing over Wi-Fi, USB or a cable</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/devices.png" alt="Devices: each device with its kind, maker, address and speed, and tags such as an allowance used up or a pause until a set time">
+      <p align="center"><b>Devices</b>: who is online, their speeds, allowances and pauses</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/device-settings.png" alt="A device's settings: its name, group, outbound, DNS server and internet hours, its speed limit and its data allowance">
+      <p align="center"><b>A device's settings</b>: outbound, internet hours, limits</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/usage.png" alt="Usage: what all devices downloaded and uploaded each day of the last week, as a chart">
+      <p align="center"><b>Usage</b>: per hour or day, saved as a spreadsheet</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/outbound.png" alt="Outbound: the ways out (this computer's internet, a VPN link, a proxy), each with how fast it answers or that it is not working, and a VPN whose devices moved to its backup">
+      <p align="center"><b>Outbound</b>: VPN links and proxies, checked all the time</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/web-sign-in.png" alt="The web version's sign-in page in a browser, asking for the admin password">
+      <p align="center"><b>The web version</b>: the same app in any browser</p>
+    </td>
+  </tr>
+</table>
+
+<sub>The screenshots show made-up devices and addresses.</sub>
 
 ## What you can do with Captun
 
@@ -40,13 +79,16 @@ root and without installing any app on the phone.
 - **Keep an eye on every device.** See who is connected and how much each
   one uses, approve new devices before they get online, block one, or set a
   speed limit.
+- **Run it on a server or a Raspberry Pi.** No screen needed: Captun runs as a
+  service that starts with the computer, and you manage it from any browser.
 
 ## Features
 
 - **Wi-Fi hotspot** with your own network name and password, and a QR code
   that phones scan to join without typing.
-- **Cable sharing:** give devices on a network cable (or a USB network
-  adapter) your internet, with addresses handed out automatically (DHCP).
+- **Cable sharing:** give devices on a network cable, a switch or access
+  points (or a USB network adapter) your internet, with addresses handed out
+  automatically (DHCP). One click on Home, next to Wi-Fi and USB.
 - **USB to phone (reverse tethering)** for Android: no root, no app on the
   phone; Captun has adb built in. Captun only *gives* internet and never uses
   the phone's.
@@ -79,6 +121,9 @@ root and without installing any app on the phone.
   tells you (as desktop notifications) when a new device joins or waits to be
   allowed, when a device has used 80% or all of its allowance, and what was
   used last week.
+- **A web version:** the same pages in any browser, for a computer without a
+  screen or to manage Captun from your phone. It signs you in with an admin
+  password, uses HTTPS, and runs without the service's rights.
 
 Planned: HTTPS inspection that works **only with the explicit consent of the
 device's user**, given on the device itself (it is not active in this
@@ -94,8 +139,8 @@ version).
 
 A small service with administrator rights runs the hotspot, the DNS server
 and a packet engine that decides, connection by connection, which way each
-device's traffic goes. The desktop app shows what is happening and changes the
-settings. On Windows the engine captures devices' traffic with
+device's traffic goes. The desktop app, or the web version in a browser,
+shows what is happening and changes the settings. On Windows the engine captures devices' traffic with
 [WinDivert](https://github.com/basil00/WinDivert); on Linux it uses a TUN
 network adapter and policy routing. The full design is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -108,8 +153,11 @@ network adapter and policy routing. The full design is in
 | Cable sharing | ✅ | ✅ | not tested yet |
 | USB to phone (Android) | ✅ | ✅ | not tested yet |
 | Per-device outbounds and limits | ✅ | experimental | planned |
+| Web version (manage from a browser) | planned | ✅ `captun-server` package | planned |
 
-macOS code builds but has not run on a Mac yet. Details:
+macOS code builds but has not run on a Mac yet. Captun also runs in a
+container on newer MikroTik routers (RouterOS 7, ARM64 or x86); that is
+experimental and has only been tried on a virtual router. Details:
 [Platform status](docs/ARCHITECTURE.md#platform-status).
 
 ### Managing Captun from a browser
@@ -246,4 +294,5 @@ listed above keeps its own license.
 <sub>Keywords: Wi-Fi hotspot manager,
 internet sharing, share VPN over hotspot, reverse tethering, USB tethering
 Android without root, per-device routing, SOCKS5 proxy sharing, Xray, V2Ray,
-VLESS, Shadowsocks, DNS ad blocker, Windows mobile hotspot, Linux hotspot.</sub>
+VLESS, Shadowsocks, DNS ad blocker, Windows mobile hotspot, Linux hotspot,
+web interface, Raspberry Pi, headless server, data usage limits per device.</sub>
