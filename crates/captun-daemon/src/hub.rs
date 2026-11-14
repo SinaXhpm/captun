@@ -70,9 +70,24 @@ fn write<T>(m: &RwLock<T>, value: T) {
     *m.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
 }
 
+/// The hub's DNS: one resolver with its settings, listening where each
+/// shared network's devices send their queries.
 struct DnsRuntime {
     handler: Arc<DnsHandler>,
-    /// The address devices send their queries to.
+    listeners: Vec<DnsListener>,
+}
+
+/// Which shared network a DNS listener serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DnsNet {
+    Hotspot,
+    /// Cable sharing, whose DHCP names its gateway as the devices' DNS.
+    Access,
+}
+
+struct DnsListener {
+    net: DnsNet,
+    /// The address that network's devices send their queries to.
     gateway: IpAddr,
     /// The listening socket there, when the system let us open one. Where
     /// another server holds the address (Windows' Internet Connection
@@ -838,7 +853,7 @@ impl Hub {
                     return;
                 }
                 warn!("{message}");
-                self.stop_dns();
+                self.stop_dns_for(DnsNet::Hotspot);
                 if let Err(e) = self.backend.stop().await {
                     warn!("cannot stop the hotspot: {e}");
                 }
@@ -1436,7 +1451,7 @@ impl Hub {
                 info!(ssid = state.ssid.as_deref().unwrap_or(""), gateway = ?state.gateway, "hotspot is up");
                 self.set_hotspot_status(Self::status_from_backend(&state, None));
                 if let Some(gateway) = state.gateway {
-                    self.start_dns(gateway).await;
+                    self.start_dns(DnsNet::Hotspot, gateway).await;
                 }
                 self.reconcile_engine().await;
                 self.reconcile_reach().await;
@@ -1510,7 +1525,7 @@ impl Hub {
             "The hotspot did not start, so devices would not use this computer's internet directly: the outbounds could not be applied ({reason})"
         );
         warn!("{message}");
-        self.stop_dns();
+        self.stop_dns_for(DnsNet::Hotspot);
         if let Err(e) = self.backend.stop().await {
             warn!("cannot stop the hotspot: {e}");
         }
@@ -1527,7 +1542,7 @@ impl Hub {
         let mut status = self.hotspot_status();
         status.state = HotspotState::Stopping;
         self.set_hotspot_status(status);
-        self.stop_dns();
+        self.stop_dns_for(DnsNet::Hotspot);
         let result = self.backend.stop().await.map_err(hotspot_error);
         let error = result.as_ref().err().map(|e| e.message.clone());
         let state = self.backend.state().await.unwrap_or_default();
@@ -1580,15 +1595,11 @@ impl Hub {
         }
         if before != after {
             info!(running = after.0, gateway = ?after.1, interface = ?after.2, "hotspot changed; updating DNS and routing");
-            if before.1 != after.1 {
-                self.stop_dns();
-            }
+            // A new address replaces the old one's listener.
             if let (true, Some(gateway), Some(_)) = &after {
-                if lock(&self.dns).is_none() {
-                    self.start_dns(*gateway).await;
-                }
+                self.start_dns(DnsNet::Hotspot, *gateway).await;
             } else {
-                self.stop_dns();
+                self.stop_dns_for(DnsNet::Hotspot);
             }
         }
         self.reconcile_engine().await;
@@ -1625,30 +1636,51 @@ impl Hub {
         true
     }
 
-    /// Starts the hub's DNS if the settings want it and the hotspot is up
-    /// without it (the settings just changed, say).
+    /// Starts the hub's DNS on each shared network that is up without it, if
+    /// the settings want it (the settings just changed, say).
     async fn ensure_dns(self: &Arc<Self>) {
+        if dns_config(&self.config()).is_none() {
+            return;
+        }
         let hotspot = self.hotspot_status();
         if hotspot.state == HotspotState::Running
             && let Some(gateway) = hotspot.gateway
-            && lock(&self.dns).is_none()
-            && dns_config(&self.config()).is_some()
         {
-            self.start_dns(gateway).await;
+            self.start_dns(DnsNet::Hotspot, gateway).await;
+        }
+        let access = lock(&self.access).as_ref().map(|session| session.gateway);
+        if let Some(gateway) = access {
+            self.start_dns(DnsNet::Access, IpAddr::V4(gateway)).await;
         }
     }
 
-    async fn start_dns(self: &Arc<Self>, gateway: IpAddr) {
+    /// Listens for `net`'s devices at `gateway` (in place of an earlier
+    /// address of that network), with the one resolver every network shares.
+    async fn start_dns(self: &Arc<Self>, net: DnsNet, gateway: IpAddr) {
         let config = self.config();
         let Some(dns) = dns_config(&config) else { return };
-        let settings = match DnsSettings::from_config(&dns) {
-            Ok(settings) => settings,
-            Err(e) => {
-                warn!("DNS settings rejected: {e}");
-                return;
+        let handler = {
+            let mut runtime = lock(&self.dns);
+            match runtime.as_mut() {
+                Some(running) if running.listeners.iter().any(|l| l.net == net && l.gateway == gateway) => return,
+                Some(running) => {
+                    running.listeners.retain(|l| l.net != net);
+                    running.handler.clone()
+                }
+                None => {
+                    let settings = match DnsSettings::from_config(&dns) {
+                        Ok(settings) => settings,
+                        Err(e) => {
+                            warn!("DNS settings rejected: {e}");
+                            return;
+                        }
+                    };
+                    let handler = Arc::new(DnsHandler::new(settings, dns::router(self), Some(dns::observer(self))));
+                    *runtime = Some(DnsRuntime { handler: handler.clone(), listeners: Vec::new() });
+                    handler
+                }
             }
         };
-        let handler = Arc::new(DnsHandler::new(settings, dns::router(self), Some(dns::observer(self))));
         let listen = SocketAddr::new(gateway, config.dns.port);
         let server = match captun_dns::serve(listen, handler.clone()).await {
             Ok(server) => {
@@ -1664,7 +1696,24 @@ impl Hub {
                 None
             }
         };
-        *lock(&self.dns) = Some(DnsRuntime { handler, gateway, _server: server });
+        let listener = DnsListener { net, gateway, _server: server };
+        let mut runtime = lock(&self.dns);
+        match runtime.as_mut() {
+            // Unless that network started it meanwhile, or the resolver was
+            // replaced (DNS turned off and on again while the socket opened).
+            Some(running) if Arc::ptr_eq(&running.handler, &handler) => {
+                if !running.listeners.iter().any(|l| l.net == net) {
+                    running.listeners.push(listener);
+                }
+            }
+            Some(_) => {}
+            // The other network went down meanwhile and took the resolver
+            // with it: it is still wanted here.
+            None if dns_config(&self.config()).is_some() => {
+                *runtime = Some(DnsRuntime { handler, listeners: vec![listener] });
+            }
+            None => {}
+        }
     }
 
     /// The hub's own DNS, when `destination` is where devices send DNS queries
@@ -1679,9 +1728,22 @@ impl Hub {
         let enforce = self.config().dns.enforce;
         let dns = lock(&self.dns);
         let runtime = dns.as_ref()?;
-        (runtime.gateway == addr.ip() || enforce).then(|| runtime.handler.clone())
+        (enforce || runtime.listeners.iter().any(|l| l.gateway == addr.ip())).then(|| runtime.handler.clone())
     }
 
+    /// Stops listening for `net`'s devices; the last network to go takes the
+    /// resolver with it.
+    fn stop_dns_for(&self, net: DnsNet) {
+        let mut runtime = lock(&self.dns);
+        if let Some(running) = runtime.as_mut() {
+            running.listeners.retain(|l| l.net != net);
+            if running.listeners.is_empty() {
+                runtime.take();
+            }
+        }
+    }
+
+    /// Stops the hub's DNS everywhere (turned off, or the service stops).
     fn stop_dns(&self) {
         lock(&self.dns).take();
     }
@@ -1851,7 +1913,7 @@ impl Hub {
                     Err(e) => warn!("DNS settings rejected: {e}"),
                 },
                 (None, Some(_)) => self.stop_dns(),
-                // Starting needs the hotspot's address: `ensure_dns` does it.
+                // Starting needs the networks' addresses: `ensure_dns` does it.
                 (_, None) => {}
             }
         }
@@ -2374,6 +2436,11 @@ impl Hub {
                 _net: net,
             });
         }
+        // Its DHCP names the gateway as the devices' DNS: answer there.
+        let gateway = lock(&self.access).as_ref().map(|session| session.gateway);
+        if let Some(gateway) = gateway {
+            self.start_dns(DnsNet::Access, IpAddr::V4(gateway)).await;
+        }
         // Steer the access network into the engine if transparent routing is on.
         self.reconcile_engine().await;
         self.reconcile_reach().await;
@@ -2394,8 +2461,10 @@ impl Hub {
     /// Drops the access session (stops DHCP, reverts the OS changes). Callers that
     /// need ordering with other access operations hold `access_ctl`.
     fn stop_access_locked(&self) {
-        if let Some(session) = lock(&self.access).take() {
+        let session = lock(&self.access).take();
+        if let Some(session) = session {
             info!(interface = %session.interface, "access network down");
+            self.stop_dns_for(DnsNet::Access);
         }
     }
 
@@ -3114,7 +3183,7 @@ mod tests {
         // An address this computer does not have: no socket can be opened, as
         // when Windows' Internet Connection Sharing holds the hotspot address.
         let gateway = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        hub.start_dns(gateway).await;
+        hub.start_dns(DnsNet::Hotspot, gateway).await;
         let at = |s: &str| hub.local_dns_for(&s.parse().unwrap()).is_some();
         assert!(at("192.0.2.1:53"));
         assert!(!at("192.0.2.1:80"), "only DNS");
@@ -3127,6 +3196,34 @@ mod tests {
         assert!(at("192.0.2.1:53"));
         hub.stop_dns();
         assert!(!at("192.0.2.1:53"));
+    }
+
+    /// Cable sharing's DHCP names its gateway as the devices' DNS, so the hub
+    /// answers there too, with the same resolver as on the hotspot; each
+    /// network's listener comes and goes with that network alone.
+    #[tokio::test]
+    async fn dns_is_answered_on_each_shared_network_and_goes_with_it() {
+        let (hub, _events) = hub(None);
+        let mut config = Config::default();
+        config.dns.enforce = false;
+        hub.set_config(config).await.unwrap();
+        let at = |s: &str| hub.local_dns_for(&s.parse().unwrap()).is_some();
+        let resolver = || lock(&hub.dns).as_ref().map(|r| r.handler.clone());
+        hub.start_dns(DnsNet::Hotspot, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))).await;
+        let first = resolver().unwrap();
+        hub.start_dns(DnsNet::Access, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))).await;
+        assert!(at("192.0.2.1:53") && at("198.51.100.1:53"), "both networks");
+        assert!(Arc::ptr_eq(&first, &resolver().unwrap()), "one resolver, so settings reach both");
+        // The hotspot moving to another address replaces only its own listener.
+        hub.start_dns(DnsNet::Hotspot, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9))).await;
+        assert!(!at("192.0.2.1:53") && at("192.0.2.9:53") && at("198.51.100.1:53"));
+        // The hotspot stopping leaves cable sharing answered.
+        hub.stop_dns_for(DnsNet::Hotspot);
+        assert!(!at("192.0.2.9:53") && at("198.51.100.1:53"));
+        assert!(hub.status().dns_running);
+        // The last network to go takes the resolver with it.
+        hub.stop_dns_for(DnsNet::Access);
+        assert!(!at("198.51.100.1:53") && resolver().is_none() && !hub.status().dns_running);
     }
 
     fn seen(mac: MacAddr, ip: Option<&str>) -> ObservedClient {

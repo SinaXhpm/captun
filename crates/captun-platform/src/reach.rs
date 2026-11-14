@@ -413,6 +413,11 @@ fn chain(kind: &str, subnet: Ipv4Net) -> String {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 type Plan = (Vec<Argv>, Vec<Argv>);
 
+/// Packets of connections already let through, and the errors that belong to
+/// them: first in every chain that holds things back.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ESTABLISHED: [&str; 6] = ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"];
+
 /// The iptables plan for one network: IPv4, then IPv6, which is best effort
 /// (not every system has ip6tables).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -432,6 +437,10 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
             argv("iptables", &all)
         };
         apply.push(argv("iptables", &["-N", &input]));
+        // Replies to what this computer opened come in here too where the
+        // shared port is also its way out (a router's container, one port
+        // to both the devices and the router): only new connections are held.
+        apply.push(rule(&ESTABLISHED));
         apply.push(rule(&["-p", "udp", "--dport", "67", "-j", "RETURN"]));
         apply.push(rule(&["-d", &gateway, "-p", "udp", "--dport", "53", "-j", "RETURN"]));
         apply.push(rule(&["-d", &gateway, "-p", "tcp", "--dport", "53", "-j", "RETURN"]));
@@ -457,9 +466,14 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
             argv("iptables", &all)
         };
         apply.push(argv("iptables", &["-N", &forward]));
+        // Replies to the devices' own connections, which come in on this
+        // port where it is also the way out.
+        apply.push(rule(&ESTABLISHED));
         if !reach.each_other {
-            // Back out the way it came: one device to another through here.
-            apply.push(rule(&["-o", dev, "-j", "DROP"]));
+            // Back out the way it came, to the devices' own network: one
+            // device to another through here. Not the internet, which leaves
+            // by this port too where it is the only one.
+            apply.push(rule(&["-o", dev, "-d", &subnet, "-j", "DROP"]));
         }
         if !reach.home_network {
             apply.push(rule(&["-d", &subnet, "-j", "RETURN"]));
@@ -488,6 +502,8 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
     apply6.push(argv("ip6tables", &["-N", &input]));
     apply6.extend(ROUTER_MESSAGES.map(|kind| icmpv6(kind, "DROP")));
     if !reach.this_computer {
+        // After the router messages, which are never let through.
+        apply6.push(rule(&ESTABLISHED));
         // What finding neighbours needs, and DHCPv6 and DNS where the system
         // serves them.
         apply6.extend(NEIGHBOUR_DISCOVERY.map(|kind| icmpv6(kind, "RETURN")));
@@ -655,6 +671,7 @@ mod tests {
             rules,
             [
                 "iptables -N CAPTUN-IN-192-168-137-0",
+                "iptables -A CAPTUN-IN-192-168-137-0 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
                 "iptables -A CAPTUN-IN-192-168-137-0 -p udp --dport 67 -j RETURN",
                 "iptables -A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p udp --dport 53 -j RETURN",
                 "iptables -A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p tcp --dport 53 -j RETURN",
@@ -671,6 +688,7 @@ mod tests {
                 "ip6tables -N CAPTUN-IN6-192-168-137-0",
                 "ip6tables -A CAPTUN-IN6-192-168-137-0 -p ipv6-icmp -m icmp6 --icmpv6-type 134 -j DROP",
                 "ip6tables -A CAPTUN-IN6-192-168-137-0 -p ipv6-icmp -m icmp6 --icmpv6-type 137 -j DROP",
+                "ip6tables -A CAPTUN-IN6-192-168-137-0 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
                 "ip6tables -A CAPTUN-IN6-192-168-137-0 -p ipv6-icmp -m icmp6 --icmpv6-type 133 -j RETURN",
                 "ip6tables -A CAPTUN-IN6-192-168-137-0 -p ipv6-icmp -m icmp6 --icmpv6-type 135 -j RETURN",
                 "ip6tables -A CAPTUN-IN6-192-168-137-0 -p ipv6-icmp -m icmp6 --icmpv6-type 136 -j RETURN",
@@ -708,7 +726,7 @@ mod tests {
     fn linux_holds_back_the_home_network_and_device_to_device_forwarding() {
         let ((apply, cleanup), (apply6, _)) = linux_steps(&config(true, false, false));
         let rules: Vec<String> = apply.iter().map(|(p, a)| format!("{p} {}", a.join(" "))).collect();
-        assert!(rules.contains(&"iptables -A CAPTUN-FWD-192-168-137-0 -o wlan0 -j DROP".to_string()), "{rules:?}");
+        assert!(rules.contains(&"iptables -A CAPTUN-FWD-192-168-137-0 -o wlan0 -d 192.168.137.0/24 -j DROP".to_string()), "{rules:?}");
         assert!(rules.contains(&"iptables -A CAPTUN-FWD-192-168-137-0 -d 192.168.0.0/16 -j DROP".to_string()), "{rules:?}");
         // The devices' own network is let through before the private ranges.
         let own = rules.iter().position(|r| r == "iptables -A CAPTUN-FWD-192-168-137-0 -d 192.168.137.0/24 -j RETURN").unwrap();
@@ -721,6 +739,34 @@ mod tests {
         assert_eq!(apply6.len(), 4, "{apply6:?}");
         assert!(!apply6.iter().any(|(_, a)| a.join(" ") == "-A CAPTUN-IN6-192-168-137-0 -j DROP"));
         assert_eq!(cleanup.len(), 6);
+    }
+
+    /// Where the shared port is also the way out (a container on a router,
+    /// one port to the devices and the router alike), replies to this
+    /// computer's own connections and the devices' come in on it: every chain
+    /// lets them through before holding anything back, and device to device
+    /// means the devices' own network, not everything leaving by that port.
+    #[test]
+    fn linux_lets_replies_in_where_the_shared_port_is_also_the_way_out() {
+        for mask in 0..8u8 {
+            let config = config(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            let ((apply, _), (apply6, _)) = linux_steps(&config);
+            let rules: Vec<String> = apply.iter().map(|(_, a)| a.join(" ")).collect();
+            for chain in ["CAPTUN-IN-192-168-137-0", "CAPTUN-FWD-192-168-137-0"] {
+                let Some(created) = rules.iter().position(|r| *r == format!("-N {chain}")) else { continue };
+                assert_eq!(
+                    rules[created + 1],
+                    format!("-A {chain} -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"),
+                    "first in {chain} with {:?}",
+                    config.reach
+                );
+            }
+            assert!(!rules.iter().any(|r| r.ends_with("-o wlan0 -j DROP")), "not all of the port: {rules:?}");
+            let rules6: Vec<String> = apply6.iter().map(|(_, a)| a.join(" ")).collect();
+            let established = rules6.iter().position(|r| r.contains("ESTABLISHED"));
+            let drops_all = rules6.iter().any(|r| r == "-A CAPTUN-IN6-192-168-137-0 -j DROP");
+            assert_eq!(established.is_some(), drops_all, "IPv6 replies let in exactly when the rest is held: {rules6:?}");
+        }
     }
 
     #[test]

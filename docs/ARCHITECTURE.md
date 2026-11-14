@@ -104,7 +104,7 @@ inspection.
 | `captun-sniff` | Bounds-checked parsers for the first bytes of a flow: TLS ClientHello (SNI, ALPN, ECH; reassembled across records) and HTTP/1.x `Host`. Fuzz-tested. |
 | `captun-outbound` | The `Outbound` trait and its implementations: `Direct` (pinned to an interface with `IP_UNICAST_IF` / `SO_BINDTODEVICE` / `IP_BOUND_IF`), SOCKS5 (auth + UDP ASSOCIATE), HTTP CONNECT over TCP or TLS (HTTPS proxies, certificate checked against the bundled Mozilla roots), `Block`, chaining through `via`, and `Unavailable` for egresses that must fail closed. `Direct` looks names up on the system's resolver for at most 5 s, at most 16 at once for devices' traffic and 8 more kept for the service's own connections (a proxy's server named by host, list downloads), so slow names devices ask for never hold those up (getaddrinfo cannot be stopped, so a stalled one keeps its place until it ends rather than taking more of the shared blocking threads), and `udp_session_to` opens only the socket the target's address family needs; a SOCKS5 proxy opens its relay with it, so a UDP flow through Xray holds one UDP socket, not two. `fetch` downloads a file over HTTP(S) through any of them (online lists). |
 | `captun-xray` | VPN-link egresses through a supervised [Xray-core] sidecar: turns parsed links into Xray JSON, runs the program with the config on stdin, gives every egress its own loopback SOCKS5 inbound with per-run credentials, restarts it with backoff, and scrubs secrets from its log lines. On Windows it runs Xray at low integrity, and settings that would make Xray use files on this computer are refused (`captun_core::link::xray_settings_problem`). Tested end to end against the real program. |
-| `captun-dns` | DNS server (UDP+TCP) with blocklist, overrides, TTL-aware cache and per-device upstreams over UDP/TCP/DoT/DoH. Each query leaves the way the device's rules send its name (by default the device's own egress), so DNS never leaks around a proxy, and names the rules block are answered as blocked. |
+| `captun-dns` | DNS server (UDP+TCP) with blocklist, overrides, TTL-aware cache and per-device upstreams over UDP/TCP/DoT/DoH. Each query leaves the way the device's rules send its name (by default the device's own egress), so DNS never leaks around a proxy, and names the rules block are answered as blocked. The service runs one resolver, listening at each shared network's gateway while that network is up: the hotspot's address and cable sharing's, whose DHCP names it as the devices' DNS. |
 | `captun-engine` | The routing engine. Userspace TCP stacks (smoltcp: retransmission on timers, fast retransmit, CUBIC congestion control, resets for unknown connections), one per processor, answer every connection a device opens and UDP flows are kept in a table; a `Dispatcher` classifies each flow (admission, rules, egress), and it is relayed through the chosen egress with per-client bandwidth limits and byte accounting. UDP an egress cannot carry (a SOCKS5 proxy that answers UDP ASSOCIATE with "command not supported", which the outbound remembers for a minute, or `udp = "block"`) is refused with ICMP port unreachable rather than dropped silently, so browsers give up on QUIC at once and use HTTPS over TCP. A failed flow keeps refusing its datagrams for 5 s before the egress is tried again, and nothing ever goes out another way. A SOCKS5/HTTP-CONNECT **inbound** drives the same path for traffic that arrives already proxied (reverse tethering). Fully tested without a packet device. |
 | `captun-platform` | Hotspot backends (Windows: Mobile hotspot, falling back to the WLAN hosted network; Linux: NetworkManager, falling back to hostapd; macOS: observes the system's Internet Sharing) and interface discovery. The routing engine and capture steer by interface name, so any adapter the computer itself uses for internet (Ethernet, Wi-Fi, a VPN adapter) is a `direct` egress like any other. |
 | `captun-adb` | Captun's **built-in adb**: a native USB Android Debug Bridge client (via [`adb_client`] over libusb, compiled into the service — device discovery, CNXN/AUTH with a persistent RSA key, shell, install), so no external `adb` binary or Android platform-tools is needed. Drives no-app reverse tethering (the phone uses this computer's internet over the RNDIS/NCM link), with a post-session safety notice. Operations are modelled as pure, unit-tested `AdbOp` plans. |
@@ -180,6 +180,22 @@ inspection.
 | USB to phone (reverse tethering) | ✅ | ✅ (NetworkManager told never to route through the phone) | untested | — | — |
 | Per-device routing, limits | engine (WinDivert capture, ICS's copies dropped), works on a phone | engine (policy routing), experimental | planned (pf + utun) | planned (root) | — |
 | What devices can reach (this computer, each other, home network) | WinDivert + firewall rule; device to device over Wi-Fi is up to the driver | iptables + the access point's isolation | not yet | — | — |
+
+**On a MikroTik router (RouterOS 7 container), experimental.** Tested on
+RouterOS 7.25.1 CHR (x86) under QEMU/KVM: the router's `container` package
+gives a container root with every capability, `/dev/net/tun`, policy
+routing, iptables (nft and legacy) and forwarding, on a 5.6 kernel. The Linux
+service runs there with its own settings file (`--config`), sharing its
+container port (a veth on the router's LAN bridge) as cable sharing: devices
+on that bridge get their address, DNS and internet from Captun, through the
+routing engine, while the router's own DHCP stays off on that bridge.
+`/etc/captun` is mounted from the router's disk, so settings and usage
+history survive a new image. Images are plain `docker save` tars for amd64
+and arm64 (most new MikroTik models), built from Ubuntu 22.04's base with
+`ip`, `iptables` and `sysctl`. The router's Wi-Fi stays RouterOS's: Captun
+manages the devices on the bridge, not the radio. Not yet tried on real
+hardware, and there is no way to manage it there but the settings file until
+the web version exists.
 
 ## What Captun needs on each system
 
@@ -871,11 +887,16 @@ and lifts them on shutdown.
   driver's decision: that traffic never reaches Windows' IP layer, and the GUI
   says so instead of offering a switch.
 - **Linux:** iptables chains per network. `INPUT` covers this computer, sparing
-  DHCP and DNS; `FORWARD` covers device to device through this computer and
-  the private ranges; IPv6 to this computer is handled on a best-effort basis
-  (`ip6tables`): router advertisements and redirects from devices are always
-  dropped, and with this computer kept out, so is everything else but what
-  finding neighbours needs, DHCPv6 and DNS.
+  DHCP and DNS; `FORWARD` covers device to device through this computer (back
+  out the same port to the devices' own subnet) and the private ranges; IPv6
+  to this computer is handled on a best-effort basis (`ip6tables`): router
+  advertisements and redirects from devices are always dropped, and with this
+  computer kept out, so is everything else but what finding neighbours needs,
+  DHCPv6 and DNS. Each chain first lets through packets of connections already
+  let through (`conntrack ESTABLISHED,RELATED`): where the shared port is also
+  the way out, as in a container on a MikroTik router with one port to both
+  the devices and the router, the replies to this computer's own connections
+  and to the devices' come in on it, and only new connections are held back.
   The access point's own isolation (`ap-isolation`, `ap_isolate`) keeps Wi-Fi
   devices apart, so the hotspot restarts when that setting changes.
 - **Elsewhere:** not enforced yet (`local_access` says "unsupported").
