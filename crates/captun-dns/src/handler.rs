@@ -9,11 +9,15 @@ use std::{
 use hickory_proto::{
     op::{Message, MessageType, OpCode, Query, ResponseCode},
     rr::{
-        RData, Record, RecordType,
+        Name, RData, Record, RecordType,
         rdata::{A, AAAA},
     },
 };
-use captun_core::{config::BlockResponse, domain::normalize_domain, time::now_millis};
+use captun_core::{
+    config::BlockResponse,
+    domain::{is_valid_hostname, normalize_domain},
+    time::now_millis,
+};
 use captun_outbound::Outbound;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -61,6 +65,20 @@ type ServerVia = (String, String);
 
 /// Looks up a name's addresses; blocks.
 type Resolve = Arc<dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync>;
+
+/// What a lookup made for a device came to ([`DnsHandler::addresses`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Addresses {
+    /// The name's addresses: its IPv4 ones when it has any, else its IPv6.
+    Found(Vec<IpAddr>),
+    /// The blocklist or the device's rules block the name, or the device
+    /// is not let in.
+    Blocked,
+    /// The name does not exist, or has no address.
+    None,
+    /// No answer could be had.
+    Failed,
+}
 
 /// Resolves one query at a time; shared by the UDP and TCP servers. All locks
 /// are synchronous and never held across an await.
@@ -224,12 +242,70 @@ impl DnsHandler {
         let question = request.queries()[0].clone();
         let name = normalize_domain(&question.name().to_ascii()).into_owned();
         let route = self.router.route(client, &name);
-        let (response, outcome, upstream) = self.resolve(&request, &question, &name, route.as_ref(), client).await;
+        let (response, _) = self.answer(&request, &question, name, route.as_ref(), client, started).await;
+        finish(response, &request, transport)
+    }
 
+    /// Looks `name` up for the device at `client`, whose queries go by
+    /// `route` (`None`: a device that is not let in), exactly as a query
+    /// the device sends itself is answered: the blocklist, the overrides,
+    /// the device's rules, the cache and its DNS server, and the same entry
+    /// in the lookup log. For a proxy, which devices ask for names where
+    /// they would otherwise look them up and ask for the address. IPv4
+    /// addresses when the name has any, else IPv6.
+    pub async fn addresses(&self, name: &str, client: IpAddr, route: Option<&crate::DnsRoute>) -> Addresses {
+        let name = normalize_domain(name).into_owned();
+        // What is not a name is not asked of anyone.
+        if !is_valid_hostname(&name) {
+            return Addresses::None;
+        }
+        let Ok(mut asked) = Name::from_ascii(&name) else { return Addresses::None };
+        asked.set_fqdn(true);
+        let mut failed = false;
+        for qtype in [RecordType::A, RecordType::AAAA] {
+            let question = Query::query(asked.clone(), qtype);
+            let mut request = Message::new();
+            request
+                .set_id(rand::random())
+                .set_message_type(MessageType::Query)
+                .set_op_code(OpCode::Query)
+                .set_recursion_desired(true)
+                .add_query(question.clone());
+            let (response, outcome) = self.answer(&request, &question, name.clone(), route, client, Instant::now()).await;
+            match (outcome, response.response_code()) {
+                (Outcome::Blocked, _) => return Addresses::Blocked,
+                // Refused for want of a route: the device is not let in.
+                (Outcome::Refused, _) if route.is_none() => return Addresses::Blocked,
+                (_, ResponseCode::NoError) => {
+                    // "0.0.0.0" is how some DNS servers say a name is blocked.
+                    let found: Vec<IpAddr> = answered_addrs(&response).into_iter().filter(|a| !a.is_unspecified()).collect();
+                    if !found.is_empty() {
+                        return Addresses::Found(found);
+                    }
+                }
+                // No such name: it has no addresses of the other kind either.
+                (_, ResponseCode::NXDomain) => return Addresses::None,
+                _ => failed = true,
+            }
+        }
+        if failed { Addresses::Failed } else { Addresses::None }
+    }
+
+    /// Answers one question and tells the observer of it.
+    async fn answer(
+        &self,
+        request: &Message,
+        question: &Query,
+        name: String,
+        route: Option<&crate::DnsRoute>,
+        client: IpAddr,
+        started: Instant,
+    ) -> (Message, Outcome) {
+        let (response, outcome, upstream) = self.resolve(request, question, &name, route, client).await;
         if let Some(observer) = &self.observer {
             observer.on_query(QueryEvent {
                 at_ms: now_millis(),
-                client: route.as_ref().and_then(|r| r.client),
+                client: route.and_then(|r| r.client),
                 client_ip: client,
                 name,
                 qtype: question.query_type().to_string(),
@@ -240,7 +316,7 @@ impl DnsHandler {
                 latency_ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
             });
         }
-        finish(response, &request, transport)
+        (response, outcome)
     }
 
     async fn resolve(
@@ -837,5 +913,135 @@ mod tests {
         assert!(lock(&h.reach).is_empty());
         assert_eq!(answered_addrs(&ask(&h, "c.test.", RecordType::A).await), [SERVER_FOUND]);
         assert_eq!((asked.load(Ordering::SeqCst), lookups.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    /// What the observer was told, in order.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<QueryEvent>>);
+
+    impl QueryObserver for Told {
+        fn on_query(&self, event: QueryEvent) {
+            lock(&self.0).push(event);
+        }
+    }
+
+    /// A DNS server on UDP that answers every query with `code` and no
+    /// records; counts the queries.
+    async fn refusing_server(code: ResponseCode) -> (SocketAddr, Arc<AtomicUsize>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let (n, peer) = match socket.recv_from(&mut buf).await {
+                    Ok(received) => received,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => return,
+                };
+                counted.fetch_add(1, Ordering::SeqCst);
+                let request = Message::from_vec(&buf[..n]).unwrap();
+                let _ = socket.send_to(&response_to(&request, code).to_vec().unwrap(), peer).await;
+            }
+        });
+        (addr, asked)
+    }
+
+    /// A handler whose DNS server "u" is at `server`, with a blocklist and
+    /// an override, and the route a device's queries take through it.
+    fn handler_for_a_device(server: SocketAddr) -> (DnsHandler, DnsRoute, Arc<Told>) {
+        use captun_core::config::DnsOverride;
+        let upstream =
+            DnsUpstreamConfig { id: "u".into(), protocol: DnsProtocol::Udp, address: server.to_string(), server_name: None, path: None };
+        let config = DnsConfig {
+            default_upstream: "u".into(),
+            upstreams: vec![upstream],
+            blocklist: vec!["ads.test".parse().unwrap()],
+            overrides: vec![DnsOverride { domain: "printer.home".parse().unwrap(), addrs: vec![IpAddr::V6(Ipv6Addr::LOCALHOST)] }],
+            ..DnsConfig::default()
+        };
+        let direct: Arc<dyn Outbound> = Arc::new(Direct::new(EgressId::new("direct"), None));
+        let told = Arc::new(Told::default());
+        let h = DnsHandler::new(DnsSettings::from_config(&config).unwrap(), Arc::new(GoesDirect(direct.clone())), Some(told.clone()));
+        let device = captun_core::MacAddr::new([2, 0, 0, 0, 0, 9]);
+        let route = DnsRoute { upstream: "u".into(), outbound: direct, client: Some(device), system_fallback: false, blocked: false };
+        (h, route, told)
+    }
+
+    /// A proxy asks for a device, which would otherwise have asked itself.
+    #[tokio::test]
+    async fn a_lookup_made_for_a_device_is_answered_as_its_own_queries_are() {
+        let (server, asked) = answering_server().await;
+        let (h, route, told) = handler_for_a_device(server);
+
+        // Through the device's DNS server, and noted as the device's lookup.
+        assert_eq!(h.addresses("Site.Test", DEVICE, Some(&route)).await, Addresses::Found(vec![SERVER_FOUND]));
+        {
+            let told = lock(&told.0);
+            let event = told.last().unwrap();
+            assert_eq!((event.name.as_str(), event.qtype.as_str(), event.client_ip), ("site.test", "A", DEVICE));
+            assert_eq!((event.client, &event.addrs), (route.client, &vec![SERVER_FOUND]));
+            assert_eq!(event.outcome, Outcome::NoError);
+        }
+        // Asked again, it is in the cache, as for the device's own queries.
+        assert_eq!(h.addresses("site.test.", DEVICE, Some(&route)).await, Addresses::Found(vec![SERVER_FOUND]));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(lock(&told.0).last().unwrap().outcome, Outcome::Cached);
+        // And a query the device sends itself finds it there too.
+        assert_eq!(answered_addrs(&ask(&h, "site.test.", RecordType::A).await), [SERVER_FOUND]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // The blocklist, the device's own rules, and a device that is not let in.
+        assert_eq!(h.addresses("ads.test", DEVICE, Some(&route)).await, Addresses::Blocked);
+        assert_eq!(h.addresses("sub.ads.test", DEVICE, Some(&route)).await, Addresses::Blocked);
+        let by_its_rules = DnsRoute { blocked: true, ..route.clone() };
+        assert_eq!(h.addresses("other.test", DEVICE, Some(&by_its_rules)).await, Addresses::Blocked);
+        assert_eq!(h.addresses("other.test", DEVICE, None).await, Addresses::Blocked);
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "a blocked name was asked of the DNS server");
+
+        // A name given an address here: IPv6 when that is all it has.
+        assert_eq!(h.addresses("printer.home", DEVICE, Some(&route)).await, Addresses::Found(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]));
+        // What is no name has no address.
+        assert_eq!(h.addresses("not a name", DEVICE, Some(&route)).await, Addresses::None);
+        assert_eq!(h.addresses("", DEVICE, Some(&route)).await, Addresses::None);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_made_for_a_device_tells_no_such_name_from_no_answer() {
+        // No such name: said once, not asked again for the other kind of address.
+        let (server, asked) = refusing_server(ResponseCode::NXDomain).await;
+        let (h, route, _told) = handler_for_a_device(server);
+        assert_eq!(h.addresses("gone.test", DEVICE, Some(&route)).await, Addresses::None);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // A name with no address of either kind: both asked for.
+        let (server, asked) = refusing_server(ResponseCode::NoError).await;
+        let (h, route, _told) = handler_for_a_device(server);
+        assert_eq!(h.addresses("empty.test", DEVICE, Some(&route)).await, Addresses::None);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+        // A DNS server that fails is not a name that does not exist.
+        let (server, _asked) = refusing_server(ResponseCode::ServFail).await;
+        let (h, route, _told) = handler_for_a_device(server);
+        assert_eq!(h.addresses("any.test", DEVICE, Some(&route)).await, Addresses::Failed);
+    }
+
+    /// Some DNS servers answer a blocked name with the address 0.0.0.0.
+    #[tokio::test]
+    async fn an_answer_of_no_address_at_all_is_no_address() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                let request = Message::from_vec(&buf[..n]).unwrap();
+                let qtype = request.queries()[0].query_type();
+                let answer = local_answer(&request, qtype, &[IpAddr::V4(Ipv4Addr::UNSPECIFIED), IpAddr::V6(Ipv6Addr::UNSPECIFIED)]);
+                let _ = socket.send_to(&answer.to_vec().unwrap(), peer).await;
+            }
+        });
+        let (h, route, _told) = handler_for_a_device(server);
+        assert_eq!(h.addresses("blocked-upstream.test", DEVICE, Some(&route)).await, Addresses::None);
     }
 }

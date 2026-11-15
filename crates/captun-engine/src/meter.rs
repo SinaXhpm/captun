@@ -11,6 +11,8 @@ use std::{
 use captun_core::MacAddr;
 use captun_policy::TokenBucket;
 
+use crate::dispatch::FlowBytes;
+
 /// One speed limit's bucket, shared by everything it paces.
 type Bucket = Arc<Mutex<TokenBucket>>;
 
@@ -212,20 +214,30 @@ fn way(direction: Direction) -> usize {
 }
 
 /// RAII counter for one flow: bumps the active-flow gauge while it lives and
-/// records bytes as they move.
+/// records bytes as they move, also for the flow alone when it is recorded.
 #[derive(Debug)]
 pub struct FlowMeter {
     counters: Arc<Counters>,
+    own: Option<Arc<FlowBytes>>,
 }
 
 impl FlowMeter {
     pub(crate) fn new(counters: Arc<Counters>) -> Self {
         counters.flow_started();
-        Self { counters }
+        Self { counters, own: None }
+    }
+
+    /// Counts the flow's own bytes in `own` as well.
+    pub(crate) fn with_own(mut self, own: Option<Arc<FlowBytes>>) -> Self {
+        self.own = own;
+        self
     }
 
     pub(crate) fn add(&self, direction: Direction, bytes: u64) {
         self.counters.add(direction, bytes);
+        if let Some(own) = &self.own {
+            own.add(direction, bytes);
+        }
     }
 }
 

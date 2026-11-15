@@ -244,9 +244,16 @@ async fn serve_framed<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, responder: Re
 
 /// Plain DNS upstream on UDP and TCP (same port).
 async fn mock_upstream(responder: Responder) -> Mock {
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(addr).await.unwrap();
+    // The system picks the UDP port and TCP takes the same one, which now
+    // and then another program already has (Windows' side of a WSL in
+    // mirrored networking, for one): then another pair is tried.
+    let (udp, tcp, addr) = loop {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        if let Ok(tcp) = TcpListener::bind(addr).await {
+            break (udp, tcp, addr);
+        }
+    };
     let (udp_hits, tcp_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
 
     let (r, hits) = (responder.clone(), udp_hits.clone());

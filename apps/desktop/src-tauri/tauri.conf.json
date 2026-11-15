@@ -48,11 +48,15 @@
     "linux": {
       "deb": {
         "depends": ["iproute2", "iptables", "iw", "hostapd", "procps", "libudev1"],
-        "recommends": ["network-manager", "dnsmasq-base"]
+        "recommends": ["network-manager", "dnsmasq-base"],
+        "postInstallScript": "../../../packaging/linux/desktop-postinst.sh",
+        "preRemoveScript": "../../../packaging/linux/desktop-prerm.sh"
       },
       "rpm": {
         "depends": ["iproute", "iptables", "iw", "hostapd", "procps", "libudev.so.1()(64bit)"],
-        "recommends": ["NetworkManager", "dnsmasq", "iptables-nft"]
+        "recommends": ["NetworkManager", "dnsmasq", "iptables-nft"],
+        "postInstallScript": "../../../packaging/linux/desktop-postinst.sh",
+        "preRemoveScript": "../../../packaging/linux/desktop-prerm.sh"
       }
     }
   }

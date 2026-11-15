@@ -24,10 +24,11 @@ use captun_core::{
 use captun_dns::{DnsHandler, DnsServerHandle, DnsSettings};
 use captun_engine::{CounterSnapshot, EngineHandle, FlowControl, InboundConfig, TrafficMeter, serve_inbound};
 use captun_platform::capture::{SteeringGuard, Steerer};
+use captun_platform::listen_firewall::DoorKind;
 use captun_ipc::{
     AccessNetworkStatus, AdbDeviceInfo, Capabilities, ClientView, DeviceTraffic, EgressTestResult, ErrorCode, Event,
     HotspotState, HotspotStatus, InterfaceInfo, IpcError, ListsProgress, LocalAccessState, LocalAccessStatus, Request,
-    Response, RuleHits, ServiceStatus, TetherOutcome, TetherSession, RoutingState, RoutingStatus, TetherStatus,
+    Response, RuleHits, ServiceStatus, SettingsHome, TetherOutcome, TetherSession, RoutingState, RoutingStatus, TetherStatus,
     TrafficStats, XrayState, XrayStatus,
 };
 use captun_outbound::OutboundSet;
@@ -44,10 +45,12 @@ use tracing::{debug, info, warn};
 use crate::{
     capacity::Capacity,
     dns,
+    door::FirewallDoor,
     engine_glue::{FlowsEnded, Neighbors, OpenWindows},
     env::HostEnv,
     lists::{self, ListStore},
     local_access::{self, ReachView, SharedNetwork},
+    proxy::ProxyServer,
     names::LearnedNames,
     tether,
     traffic::Speeds,
@@ -118,6 +121,12 @@ struct EngineRuntime {
     steerer: Steerer,
     steerings: Vec<ActiveSteering>,
 }
+
+/// How long a service that starts with the computer waits between tries to
+/// turn on what comes up with it, and how many tries it makes: five minutes
+/// in all, by which a computer that is going to have internet has it.
+const AUTOSTART_EVERY: Duration = Duration::from_secs(15);
+const AUTOSTART_TRIES: u32 = 20;
 
 /// What one shared network's devices may reach, kept in force by its guard.
 struct ActiveReach {
@@ -427,8 +436,10 @@ pub(crate) struct Hub {
     /// Where changes are saved, or `None` when the GUI that started the
     /// service keeps the settings and this copy lives in memory only.
     config_file: Option<PathBuf>,
-    /// Set until the GUI hands over its settings (when it keeps them), which
-    /// is when hotspot autostart can run.
+    /// Set until the service has settings to go by: the GUI's, handed over
+    /// when it keeps them, or the first ones a service with a file of its
+    /// own is given while that file does not exist yet. That is when
+    /// hotspot autostart can run.
     awaiting_settings: AtomicBool,
     /// Persistent key for the built-in adb (no external adb binary is used).
     adb_key: PathBuf,
@@ -466,6 +477,8 @@ pub(crate) struct Hub {
     pub(crate) paused_now: Mutex<HashSet<MacAddr>>,
     /// What the outbounds' health checks found (`crate::egress_health`).
     pub(crate) egress_health: Mutex<HashMap<captun_core::EgressId, crate::egress_health::Health>>,
+    /// Recorded devices' connections, for the Capture page (`crate::capture`).
+    pub(crate) capture: Arc<crate::capture::Capture>,
     pub(crate) meter: Arc<TrafficMeter>,
     /// The last speed reading, taken once a second while a GUI is connected
     /// (`crate::traffic`): what the next one measures from, and the speeds
@@ -517,6 +530,10 @@ pub(crate) struct Hub {
     reach_unsupported: AtomicBool,
     /// The same settings for the routing engine, read for every new flow.
     reach_view: RwLock<Arc<ReachView>>,
+    /// The firewall's way in to the web version the native app runs.
+    web_door: FirewallDoor,
+    /// The proxy server (`crate::proxy`).
+    pub(crate) proxy: ProxyServer,
     /// Set by a GUI that asked the service to stop.
     shutdown: tokio::sync::Notify,
     events: broadcast::Sender<Event>,
@@ -566,14 +583,15 @@ impl Hub {
             // Once, at start-up, before anything is served: the only adapter
             // read that may hold an async thread.
             let interfaces = captun_platform::iface::list();
-            let reach_view = ReachView::new::<SteerKey>(&[], local_access::local_reach(&config), &interfaces);
+            let reach_view =
+                ReachView::new::<SteerKey>(&[], local_access::local_reach(&config), local_access::web_port(&config), &interfaces);
             let lists = ListStore::new(crate::paths::lists_dir());
             // The speed limit on all devices together; `commit` keeps it current.
             let meter = Arc::new(TrafficMeter::new());
             let total = config.network.limit.unwrap_or_default();
             meter.set_total_limit(total.down_kbps, total.up_kbps);
             Self {
-                awaiting_settings: AtomicBool::new(config_file.is_none()),
+                awaiting_settings: AtomicBool::new(config_file.as_ref().is_none_or(|file| !file.exists())),
                 config_file,
                 adb_key: crate::paths::adb_key(),
                 policy: RwLock::new(Arc::new(PolicyEngine::build(&config, &lists.compiled(&config)))),
@@ -600,6 +618,7 @@ impl Hub {
                 over_quota: Mutex::new(HashMap::new()),
                 paused_now: Mutex::new(HashSet::new()),
                 egress_health: Mutex::new(HashMap::new()),
+                capture: Arc::new(crate::capture::Capture::new()),
                 meter,
                 speeds: Mutex::new(Speeds::default()),
                 backend,
@@ -622,6 +641,15 @@ impl Hub {
                 reach_error: Mutex::new(None),
                 reach_unsupported: AtomicBool::new(false),
                 reach_view: RwLock::new(Arc::new(reach_view)),
+                // Tests never touch the system's firewall.
+                #[cfg(not(test))]
+                web_door: FirewallDoor::system(DoorKind::WebVersion),
+                #[cfg(test)]
+                web_door: FirewallDoor::untouched(DoorKind::WebVersion),
+                #[cfg(not(test))]
+                proxy: ProxyServer::system(),
+                #[cfg(test)]
+                proxy: ProxyServer::untouched(),
                 shutdown: tokio::sync::Notify::new(),
                 events,
                 started: Instant::now(),
@@ -914,12 +942,14 @@ impl Hub {
     pub(crate) async fn reconcile_reach(self: &Arc<Self>) {
         let _guard = self.reach_ctl.lock().await;
         let networks = self.shared_networks();
-        let reach = local_access::local_reach(&self.config());
+        let config = self.config();
+        let reach = local_access::local_reach(&config);
+        let web_port = local_access::web_port(&config);
         // Off the async threads: the monitor asks every tick, and a read can
         // take seconds on Windows.
         let ifaces = captun_platform::iface::list_async().await;
-        write(&self.reach_view, Arc::new(ReachView::new(&networks, reach, &ifaces)));
-        let desired = local_access::desired(&networks, reach, &ifaces);
+        write(&self.reach_view, Arc::new(ReachView::new(&networks, reach, web_port, &ifaces)));
+        let desired = local_access::desired(&networks, reach, web_port, &ifaces);
 
         let current = std::mem::take(&mut *lock(&self.reach));
         let (kept, stale): (Vec<_>, Vec<_>) = current
@@ -975,12 +1005,30 @@ impl Hub {
         *lock(&self.reach) = active;
     }
 
+    /// Opens or closes the firewall for the web version the native app
+    /// runs, as the settings say (`crate::door`). Cheap when nothing
+    /// changed: the monitor calls it every few seconds.
+    pub(crate) async fn reconcile_web_access(&self) {
+        let web = self.config().web;
+        self.web_door.reconcile(web.enabled.then_some(web.port)).await;
+    }
+
     /// Lifts every "what devices can reach" rule, when the service stops.
     async fn lift_reach(&self) {
         let _guard = self.reach_ctl.lock().await;
         let active = std::mem::take(&mut *lock(&self.reach));
         if !active.is_empty() {
             let _ = tokio::task::spawn_blocking(move || drop(active)).await;
+        }
+    }
+
+    /// Who keeps the settings, for an app that connects: it hands its own
+    /// over only to a service that keeps none, or has none yet.
+    pub(crate) fn settings_home(&self) -> SettingsHome {
+        match (&self.config_file, self.awaiting_settings.load(Ordering::SeqCst)) {
+            (None, _) => SettingsHome::App,
+            (Some(_), true) => SettingsHome::ServiceEmpty,
+            (Some(_), false) => SettingsHome::Service,
         }
     }
 
@@ -1041,6 +1089,14 @@ impl Hub {
     pub(crate) fn device_at(&self, ip: IpAddr) -> Option<MacAddr> {
         let listed = lock(&self.registry).by_ip(&ip.to_canonical()).map(|presence| presence.mac);
         self.neighbors.device(ip, listed)
+    }
+
+    /// The device the system's neighbor table has at `ip`, whatever the
+    /// device list says: for the proxy server, whose clients are on this
+    /// computer's own networks, where Captun hands out no addresses. Reads
+    /// memory only.
+    pub(crate) fn neighbor_at(&self, ip: IpAddr) -> Option<MacAddr> {
+        self.neighbors.device(ip, None)
     }
 
     /// Whether `mac` may still be taken to hold `ip`, for a connection it
@@ -1271,6 +1327,12 @@ impl Hub {
             Request::GetUsage { bounds, device, by_device } => self.usage_report(bounds, device, by_device).await.map(Response::Usage),
             Request::ResetQuota { mac } => self.reset_quota(mac).map(|()| Response::Ok),
             Request::AddQuota { mac, mb } => self.add_quota(mac, mb).map(|()| Response::Ok),
+            Request::GetCapture => Ok(Response::Capture(self.capture.all())),
+            Request::ClearCapture => {
+                self.capture.clear();
+                Ok(Response::Ok)
+            }
+            Request::CapturePcap { ids } => Ok(Response::Pcap(self.capture.pcap(&ids))),
         }
     }
 
@@ -1378,6 +1440,9 @@ impl Hub {
             xray: self.xray_status(),
             routing: self.routing_status(),
             local_access: self.local_access_status(),
+            web_access: self.web_door.standing().for_web(),
+            proxy: self.proxy_status(),
+            settings: self.settings_home(),
         }
     }
 
@@ -1769,6 +1834,8 @@ impl Hub {
         self.xray.apply(&[]);
         self.stop_dns();
         self.lift_reach().await;
+        self.web_door.close().await;
+        self.stop_proxy().await;
     }
 
     /// `mac`'s totals now, beside `rates` (bits per second down and up, from
@@ -1839,6 +1906,7 @@ impl Hub {
         // though it is not a hotspot station the registry tracks.
         let reverse_phone = lock(&self.tether).reverse.as_ref().map(|s| s.phone);
         let over_limit = lock(&self.over_limit).clone();
+        let via_proxy = self.proxy.users();
         let profiles: HashMap<MacAddr, &ClientProfile> = config.clients.iter().map(|p| (p.mac, p)).collect();
         // Copied out under the device-list lock, which every new flow and
         // name lookup waits on; the rest is built after it is let go.
@@ -1868,6 +1936,8 @@ impl Hub {
                 limit: profile.and_then(|p| p.limit),
                 inspect_tls: profile.is_some_and(|p| p.inspect_tls),
                 tls_consented: profile.is_some_and(consented),
+                capture: profile.is_some_and(|p| p.capture),
+                via_proxy: via_proxy.contains(&mac),
                 randomized_mac: mac.is_locally_administered(),
                 first_seen_ms: presence.map_or(0, |p| p.first_seen_ms),
                 last_seen_ms: presence.map_or(0, |p| p.last_seen_ms),
@@ -1916,6 +1986,10 @@ impl Hub {
                 // Starting needs the networks' addresses: `ensure_dns` does it.
                 (_, None) => {}
             }
+        }
+        // The lookups made for proxy clients follow the DNS settings too.
+        if crate::proxy::dns_for_proxies(&previous) != crate::proxy::dns_for_proxies(&config) {
+            self.proxy.follow_dns(&config);
         }
         {
             // Policy and config change together under the capacity lock (see
@@ -1981,30 +2055,69 @@ impl Hub {
             self.reconcile_engine().await;
         }
         self.reconcile_reach().await;
+        self.reconcile_web_access().await;
+        self.reconcile_proxy().await;
         // The GUI's settings just arrived: this is when the service "starts".
         if self.awaiting_settings.swap(false, Ordering::SeqCst) {
-            self.autostart();
+            self.autostart(false);
         }
         Ok(())
     }
 
     /// Turns on what the settings say should come up with the service: the
     /// hotspot (once it has a password) and the cable-shared network.
-    pub(crate) fn autostart(self: &Arc<Self>) {
+    ///
+    /// `patient`: for a service that starts with the computer, where this
+    /// computer's own internet, or the adapter to share on, may not be
+    /// there yet. What fails to start is tried again every
+    /// [`AUTOSTART_EVERY`], [`AUTOSTART_TRIES`] times in all, unless
+    /// someone took over meanwhile (started or stopped it, or turned
+    /// "comes up with it" off). Otherwise each is tried once: whoever
+    /// handed the settings over is there to see how it went.
+    pub(crate) fn autostart(self: &Arc<Self>, patient: bool) {
+        self.autostart_every(patient, AUTOSTART_EVERY);
+    }
+
+    /// [`Hub::autostart`], waiting `every` between tries.
+    fn autostart_every(self: &Arc<Self>, patient: bool, every: Duration) {
+        let tries = if patient { AUTOSTART_TRIES } else { 1 };
         let config = self.config();
         if config.hotspot.autostart && !config.hotspot.passphrase.is_empty() {
             let hub = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = hub.start_hotspot().await {
-                    warn!("autostart failed: {}", e.message);
+                for attempt in 1..=tries {
+                    match hub.start_hotspot().await {
+                        Ok(()) => return,
+                        Err(e) => warn!(attempt, tries, "autostart failed: {}", e.message),
+                    }
+                    if attempt == tries {
+                        return;
+                    }
+                    tokio::time::sleep(every).await;
+                    // Still as the failed start left it, and still wanted.
+                    if hub.hotspot_status().state != HotspotState::Failed || !hub.config().hotspot.autostart {
+                        return;
+                    }
                 }
             });
         }
         if config.access_network.enabled && config.access_network.autostart {
             let hub = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = hub.start_access_network().await {
-                    warn!("access-network autostart failed: {}", e.message);
+                for attempt in 1..=tries {
+                    match hub.start_access_network().await {
+                        Ok(()) => return,
+                        Err(e) => warn!(attempt, tries, "access-network autostart failed: {}", e.message),
+                    }
+                    if attempt == tries {
+                        return;
+                    }
+                    tokio::time::sleep(every).await;
+                    let config = hub.config();
+                    let wanted = config.access_network.enabled && config.access_network.autostart;
+                    if lock(&hub.access).is_some() || !wanted {
+                        return;
+                    }
                 }
             });
         }
@@ -2307,8 +2420,12 @@ impl Hub {
         }
 
         let dispatcher: Arc<dyn captun_engine::Dispatcher> = Arc::new(tether::ReverseDispatcher::new(self, phone));
-        let inbound =
-            serve_inbound(listener, InboundConfig::new(IpAddr::V4(link.ipv4)), dispatcher, self.meter.clone(), self.flows.clone());
+        let mut inbound_config = InboundConfig::new(IpAddr::V4(link.ipv4));
+        // A name the phone asks its proxy for is looked up as its own
+        // lookups on a shared network would be, and the connection decided
+        // by the address it leads to.
+        inbound_config.resolve = Some(crate::proxy::resolver(self, Some(phone)));
+        let inbound = serve_inbound(listener, inbound_config, dispatcher, self.meter.clone(), self.flows.clone());
 
         let plan =
             reverse_plan(ReverseMethod::SystemProxy, &ReverseParams::system_proxy(link.ipv4.to_string(), pc_port));
@@ -2766,6 +2883,9 @@ mod tests {
         running: AtomicBool,
         starts: AtomicUsize,
         stops: AtomicUsize,
+        /// How many more starts fail, as on a computer whose own internet
+        /// is not there yet.
+        failing: AtomicUsize,
         /// What `set_engine_routed` was told last.
         routed: Mutex<Option<bool>>,
         /// Runs a network of its own, as the hosted network and hostapd do.
@@ -2827,6 +2947,10 @@ mod tests {
                 });
             }
             self.0.starts.fetch_add(1, Ordering::SeqCst);
+            if self.0.failing.load(Ordering::SeqCst) > 0 {
+                self.0.failing.fetch_sub(1, Ordering::SeqCst);
+                return Err(HotspotError::Failed("this computer has no internet to share yet".into()));
+            }
             self.0.running.store(true, Ordering::SeqCst);
             Ok(self.0.snapshot())
         }
@@ -2869,6 +2993,76 @@ mod tests {
         let hub = Hub::new(None, config, Box::new(FakeHotspot(fake.clone())), events, None);
         *lock(&fake.hub) = Arc::downgrade(&hub);
         (hub, fake)
+    }
+
+    /// A service that starts with the computer keeps trying to bring the
+    /// hotspot up while the computer's own internet is not there yet; one
+    /// started from the app tries once, and nobody's choice is overridden.
+    #[tokio::test]
+    async fn a_service_started_with_the_computer_is_patient_with_what_comes_up_with_it() {
+        // As in the service, only faster.
+        let every = Duration::from_millis(20);
+        let with_password = |hub: &Arc<Hub>| {
+            let mut config = (*hub.config()).clone();
+            config.hotspot.passphrase = "seaworthy-42".into();
+            config.hotspot.autostart = true;
+            write(&hub.config, Arc::new(config));
+        };
+        // Each try is a start of the (fake) hotspot, which takes longer on a
+        // busy computer: wait for what is checked, up to a generous limit,
+        // then a few more intervals for a try too many to show.
+        let starts = |fake: &Fake| fake.starts.load(Ordering::SeqCst);
+        async fn until(done: impl Fn() -> bool) {
+            for _ in 0..1000 {
+                if done() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let state = |hub: &Hub| hub.hotspot_status().state;
+
+        // Three failed starts, then the internet is there: up at the fourth.
+        let (hub, fake) = hub_with_fake(false, false);
+        with_password(&hub);
+        fake.failing.store(3, Ordering::SeqCst);
+        hub.autostart_every(true, every);
+        until(|| starts(&fake) >= 4 && state(&hub) == HotspotState::Running).await;
+        tokio::time::sleep(every * 5).await;
+        assert_eq!(starts(&fake), 4);
+        assert_eq!(hub.hotspot_status().state, HotspotState::Running);
+
+        // Never there: given up after the tries it has, and said as failed.
+        let (hub, fake) = hub_with_fake(false, false);
+        with_password(&hub);
+        fake.failing.store(usize::MAX, Ordering::SeqCst);
+        hub.autostart_every(true, every);
+        until(|| starts(&fake) >= AUTOSTART_TRIES as usize && state(&hub) == HotspotState::Failed).await;
+        tokio::time::sleep(every * 5).await;
+        assert_eq!(starts(&fake), AUTOSTART_TRIES as usize);
+        assert_eq!(hub.hotspot_status().state, HotspotState::Failed);
+
+        // Started from the app (it handed the settings over): one try.
+        let (hub, fake) = hub_with_fake(false, false);
+        with_password(&hub);
+        fake.failing.store(usize::MAX, Ordering::SeqCst);
+        hub.autostart_every(false, every);
+        until(|| starts(&fake) >= 1 && state(&hub) == HotspotState::Failed).await;
+        tokio::time::sleep(every * 10).await;
+        assert_eq!(starts(&fake), 1);
+
+        // Someone stopped it after a failed start: theirs to decide now.
+        let (hub, fake) = hub_with_fake(false, false);
+        with_password(&hub);
+        fake.failing.store(usize::MAX, Ordering::SeqCst);
+        // Slow enough to act between two tries.
+        let slow = Duration::from_millis(400);
+        hub.autostart_every(true, slow);
+        tokio::time::sleep(slow / 2).await;
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
+        hub.stop_hotspot().await.unwrap();
+        tokio::time::sleep(slow * 3).await;
+        assert_eq!(fake.starts.load(Ordering::SeqCst), 1, "not started again behind their back");
     }
 
     /// A hub sharing over the fake hotspot with outbounds on, as the monitor
@@ -3291,10 +3485,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("captun.toml");
         let (hub, _events) = hub(Some(file.clone()));
-        assert!(!hub.awaiting_settings.load(Ordering::SeqCst));
         hub.set_client_profile(profile("Laptop")).await.unwrap();
         let saved = Config::load_or_default(&file).unwrap();
         assert_eq!(saved.clients[0].alias.as_deref(), Some("Laptop"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An app asks who keeps the settings before it hands its own over: a
+    /// service it started keeps none; one with a file of its own keeps
+    /// them, and takes the first it is given while it has none yet (a
+    /// service just set to start with the computer takes the app's).
+    #[tokio::test]
+    async fn the_service_says_who_keeps_the_settings() {
+        let (started_by_the_app, _events) = hub(None);
+        assert_eq!(started_by_the_app.settings_home(), SettingsHome::App);
+        started_by_the_app.set_config(Config::default()).await.unwrap();
+        assert_eq!(started_by_the_app.settings_home(), SettingsHome::App, "it never keeps them");
+        assert_eq!(started_by_the_app.status().settings, SettingsHome::App);
+
+        let dir = std::env::temp_dir().join(format!("captun-hub-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("captun.toml");
+        let (on_its_own, _events) = hub(Some(file.clone()));
+        assert_eq!(on_its_own.settings_home(), SettingsHome::ServiceEmpty, "no file yet");
+        assert!(on_its_own.awaiting_settings.load(Ordering::SeqCst), "nothing comes up before it has settings");
+        let mut given = Config::default();
+        given.hotspot.ssid = "From the app".into();
+        on_its_own.set_config(given).await.unwrap();
+        assert_eq!(on_its_own.status().settings, SettingsHome::Service, "the first it was given are its own now");
+        assert_eq!(Config::load_or_default(&file).unwrap().hotspot.ssid, "From the app");
+
+        // The next run finds them, and needs nobody to start.
+        let (next_run, _events) = hub(Some(file));
+        assert_eq!(next_run.settings_home(), SettingsHome::Service);
+        assert!(!next_run.awaiting_settings.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(dir);
     }
 

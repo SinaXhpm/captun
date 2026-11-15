@@ -4,7 +4,9 @@
 //! them; run on its own, it keeps them in a config file.
 
 mod capacity;
+mod capture;
 mod dns;
+mod door;
 mod egress_health;
 mod engine_glue;
 mod env;
@@ -17,6 +19,8 @@ mod logging;
 mod monitor;
 mod names;
 mod paths;
+mod pcap;
+mod proxy;
 mod tether;
 mod traffic;
 mod usage;
@@ -72,16 +76,87 @@ struct Args {
     /// uninstaller runs it.
     #[arg(long)]
     remove_usb_driver: bool,
+    /// Run as a service of Windows, which is what started this program
+    /// (Windows only; it is in the command line Windows keeps for the
+    /// service, never typed).
+    #[arg(long, conflicts_with_all = ["settings_from_gui", "install_service", "remove_service"])]
+    service: bool,
+    /// Set this service up to start with the computer and start it, say
+    /// what happened and exit (as administrator or root). Whoever may
+    /// manage it besides administrators is named with `--allow-user`
+    /// (Windows) or `--owner-uid` (Linux). From then on it keeps its
+    /// settings in its own file.
+    #[arg(long, conflicts_with_all = ["settings_from_gui", "remove_service"])]
+    install_service: bool,
+    /// With `--install-service`: start without settings of its own, so it
+    /// takes the ones the app hands it when it connects. Settings a service
+    /// set up earlier left behind are removed first.
+    #[arg(long, requires = "install_service")]
+    take_settings_from_app: bool,
+    /// Stop this service and take it out of what starts with the computer,
+    /// say what happened and exit (as administrator or root).
+    #[arg(long)]
+    remove_service: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    // A one-off job for the installer, before anything of the service: no
-    // pipe, no log, no settings.
-    if args.install_usb_driver || args.remove_usb_driver {
-        std::process::exit(usb_driver_job(args.install_usb_driver).await);
+    // One-off jobs, before anything of the service: no pipe, no log, no
+    // settings.
+    if args.install_service || args.remove_service {
+        std::process::exit(boot_service_job(&args));
     }
+    if args.install_usb_driver || args.remove_usb_driver {
+        let install = args.install_usb_driver;
+        std::process::exit(runtime()?.block_on(usb_driver_job(install)));
+    }
+    // Started by Windows as a service: its body runs on the thread Windows
+    // makes for it, and Windows is told how it goes.
+    #[cfg(windows)]
+    if args.service {
+        return captun_platform::boot_service::run_as_service(move |service| {
+            let served = runtime().map_err(anyhow::Error::from).and_then(|runtime| runtime.block_on(serve(args, Some(service))));
+            // The log, if it was opened, has the reason; Windows gets the fact.
+            u32::from(served.is_err())
+        })
+        .context("Windows did not start this program as a service (--service is for Windows to pass, not to type)");
+    }
+    runtime()?.block_on(serve(args, None))
+}
+
+/// The async runtime everything of the service runs on.
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()
+}
+
+/// What tells this program how it stands as a service of the system, where
+/// that is a thing of its own (Windows; systemd watches the process).
+#[cfg(windows)]
+type SystemService = captun_platform::boot_service::ServiceRun;
+#[cfg(not(windows))]
+type SystemService = std::convert::Infallible;
+
+/// Tells the system the service is up, when the system started it.
+fn started(_service: &Option<SystemService>) {
+    #[cfg(windows)]
+    if let Some(service) = _service {
+        service.started();
+    }
+}
+
+/// Returns when the system asks the service it started to stop; never,
+/// when the system did not start it.
+async fn system_stop(_service: &mut Option<SystemService>) {
+    #[cfg(windows)]
+    if let Some(service) = _service {
+        service.stop_asked().await;
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Runs the service until it is told to stop.
+async fn serve(args: Args, mut service: Option<SystemService>) -> anyhow::Result<()> {
 
     // Before any file work: junctions other accounts made are not followed
     // (where Windows offers that), and the data folder is made Captun's
@@ -148,11 +223,20 @@ async fn main() -> anyhow::Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         config = %config_file.as_deref().map_or_else(|| "kept by the GUI".into(), |p| p.display().to_string()),
         endpoint = endpoint.as_str(),
+        // Whether Windows started it as one of its services, and who keeps
+        // the settings: what to look for first when it did not come up
+        // with the computer as expected.
+        as_a_windows_service = service.is_some(),
+        settings = ?hub.settings_home(),
         "Captun service started"
     );
     // Only now, as the one service running: a run that stopped abruptly may
-    // have left device rules behind. Before any are put in, which reuse names.
-    let _ = tokio::task::spawn_blocking(captun_platform::reach::clear_leftovers).await;
+    // have left device rules behind, and the firewall open to the web
+    // version or the proxy server. Before any are put in, which reuse names.
+    let _ = tokio::join!(
+        tokio::task::spawn_blocking(captun_platform::reach::clear_leftovers),
+        tokio::task::spawn_blocking(captun_platform::listen_firewall::clear_leftovers),
+    );
 
     let monitor = tokio::spawn(monitor::run(hub.clone()));
     // Device speeds for the GUI, once a second while one is connected.
@@ -161,15 +245,25 @@ async fn main() -> anyhow::Result<()> {
     let usage = tokio::spawn(usage::run(hub.clone()));
     // Each outbound's health, for the app and for backups to take over.
     let egress_health = tokio::spawn(egress_health::run(hub.clone()));
-    // With the GUI keeping the settings, autostart runs once they arrive.
-    if config_file.is_some() {
-        hub.autostart();
+    // Recorded devices' connections, for the Capture page.
+    let capture = tokio::spawn(capture::run(hub.clone()));
+    // Without settings yet (the GUI keeps them, or this service's own file
+    // is still to be made), autostart runs once they arrive.
+    // Patiently: when the computer has just started, its own internet may
+    // not be there yet.
+    if hub.settings_home() == captun_ipc::SettingsHome::Service {
+        hub.autostart(true);
     }
+
+    // Up: an app can connect. Whoever started a service of the system
+    // stops waiting for it.
+    started(&service);
 
     tokio::select! {
         result = ipc_server::serve(listener, hub.clone(), token) => result?,
         () = shutdown_signal() => info!("shutting down"),
         () = hub.shutdown_requested() => info!("shutting down at the GUI's request"),
+        () = system_stop(&mut service) => info!("shutting down: the system stopped the service"),
     }
 
     // No new connection is served any more, so the token goes first.
@@ -178,6 +272,7 @@ async fn main() -> anyhow::Result<()> {
     traffic.abort();
     usage.abort();
     egress_health.abort();
+    capture.abort();
     hub.shutdown().await;
     // What was counted since the last save.
     hub.save_usage().await;
@@ -199,6 +294,107 @@ fn register_program_check() {
 fn program_check(path: &Path) -> std::io::Result<()> {
     captun_platform::trust::check_program_file(path)
         .map_err(|why| std::io::Error::new(std::io::ErrorKind::PermissionDenied, why.to_string()))
+}
+
+/// Sets the service up to start with the computer, or takes that away
+/// again, and says what happened. Returns the exit code: 0 when it is done,
+/// 1 when it is not. Needs an administrator's or root's rights, which
+/// whoever started this program for it gave it.
+fn boot_service_job(args: &Args) -> i32 {
+    use captun_platform::boot_service::{self, Manager};
+
+    let done = if args.remove_service {
+        boot_service::remove().map(|()| "Captun's service no longer starts with this computer.".to_owned())
+    } else {
+        let manager = match (&args.allow_user, paths::invoking_uid(args.owner_uid)) {
+            (Some(sid), _) if cfg!(windows) => Ok(Manager::Sid(sid.clone())),
+            (_, Some(uid)) if cfg!(unix) => Ok(Manager::Uid(uid)),
+            _ if cfg!(windows) => Err("name the account that may manage it with --allow-user <SID>".to_owned()),
+            _ => Err("name the user that may manage it with --owner-uid <number>".to_owned()),
+        };
+        let fresh = args.take_settings_from_app;
+        // The data folder is read (the running service's key) and may be
+        // changed (earlier settings removed) below: made Captun's alone
+        // first, as the service does before it touches it, so nothing here
+        // goes through a folder or a link someone else controls.
+        #[cfg(windows)]
+        let _ = captun_ipc::enforce_redirection_trust();
+        let manager = manager.and_then(|manager| {
+            paths::prepare_data_dir().map(|_notes| manager).map_err(|why| format!("Captun's data folder cannot be made safe to use: {why}"))
+        });
+        manager
+            .and_then(|manager| {
+                let program = std::env::current_exe().map_err(|e| format!("cannot find this program's own file: {e}"))?;
+                // Run while the service of the system is stopped, just
+                // before it starts: a service started another way (by the
+                // app) makes way, and with it stopped its settings can go.
+                boot_service::install(&program, &manager, &|| {
+                    stop_running_service(&Endpoint::default_service(), &paths::default_token(), MAKE_WAY_PATIENCE)?;
+                    if fresh { forget_own_settings(&paths::default_config()) } else { Ok(()) }
+                })
+            })
+            .map(|()| "Captun's service starts with this computer from now on, and is running.".to_owned())
+    };
+    match done {
+        Ok(done) => {
+            println!("{done}");
+            0
+        }
+        Err(why) => {
+            eprintln!("Captun's service could not be {}: {why}.", if args.remove_service { "taken out of what starts with this computer" } else { "set up to start with this computer" });
+            1
+        }
+    }
+}
+
+/// How long a running service gets to stop and let go of its name.
+const MAKE_WAY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Asks a Captun service that is running (one the app started, not the
+/// system) to stop, and waits until its name at `endpoint` is free: the
+/// service about to start listens there. It is asked as the app asks, with
+/// the key it wrote in `token_file`, so it stops cleanly, sharing turned
+/// off first. With none running there is nothing to do.
+fn stop_running_service(endpoint: &Endpoint, token_file: &Path, patience: std::time::Duration) -> Result<(), String> {
+    if !endpoint.is_in_use() {
+        return Ok(());
+    }
+    let token = match Token::read(token_file) {
+        Ok(token) => token,
+        Err(e) => return Err(format!("a Captun service is running whose key cannot be read ({e}); stop it, then try again")),
+    };
+    let asked = runtime().map_err(|e| e.to_string())?.block_on(async {
+        match captun_ipc::IpcClient::connect(endpoint, &token).await {
+            Ok((client, _events)) => client.call(captun_ipc::Request::Shutdown).await.map(|_| ()),
+            // One from before today's greeting stops when asked its own way.
+            Err(e) if e.is_older_service() => captun_ipc::IpcClient::shutdown_legacy(endpoint, &token).await,
+            Err(e) => Err(e),
+        }
+    });
+    if let Err(e) = asked {
+        // It may have gone meanwhile: what counts is whether the name is free.
+        if endpoint.is_in_use() {
+            return Err(format!("the Captun service that is running could not be asked to stop ({e})"));
+        }
+    }
+    let started = std::time::Instant::now();
+    while endpoint.is_in_use() {
+        if started.elapsed() >= patience {
+            return Err("the Captun service that is running did not stop; restart the computer, then try again".to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// Removes the settings file a service set up earlier left behind, so the
+/// one starting now has none of its own and takes the app's.
+fn forget_own_settings(file: &Path) -> Result<(), String> {
+    match std::fs::remove_file(file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove the earlier settings in {}: {e}", file.display())),
+    }
 }
 
 /// Installs (or removes) Captun's USB driver for phones and says what
@@ -295,6 +491,102 @@ mod tests {
         assert!(parse(&["--install-usb-driver", "--remove-usb-driver"]).is_err());
         let service = parse(&[]).unwrap();
         assert!(!service.install_usb_driver && !service.remove_usb_driver);
+    }
+
+    #[test]
+    fn starting_with_the_computer_is_set_up_and_taken_away_by_flags_of_their_own() {
+        let parse = |args: &[&str]| Args::try_parse_from(std::iter::once("captun-daemon").chain(args.iter().copied()));
+        let install = parse(&["--install-service", "--allow-user", "S-1-5-21-1-2-3-1001", "--take-settings-from-app"]).unwrap();
+        assert!(install.install_service && install.take_settings_from_app && !install.service && !install.remove_service);
+        assert!(parse(&["--remove-service"]).unwrap().remove_service);
+        // As Windows runs it: it keeps its settings itself.
+        let run = parse(&["--service", "--allow-user", "S-1-5-21-1-2-3-1001"]).unwrap();
+        assert!(run.service && !run.settings_from_gui && run.config.is_none());
+        for wrong in [
+            &["--service", "--settings-from-gui"][..],
+            &["--install-service", "--remove-service"],
+            &["--install-service", "--settings-from-gui"],
+            &["--take-settings-from-app"],
+            &["--service", "--install-service"],
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    /// Before the service that starts with the computer takes the name, a
+    /// service already running (the one the app started) is asked to stop,
+    /// the way the app asks, and waited for. None running: nothing to do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_running_service_makes_way_for_the_one_that_starts_with_the_computer() {
+        use captun_ipc::{ClientFrame, Request, Response, ServerFrame, handshake, split};
+
+        let dir = std::env::temp_dir().join(format!("captun-make-way-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        let endpoint = Endpoint::new(format!(r"\\.\pipe\captun-daemon-test-make-way-{}", std::process::id()));
+        #[cfg(unix)]
+        let endpoint = Endpoint::new(dir.join("service.sock").display().to_string());
+        let key = dir.join("ipc.token");
+        let patience = std::time::Duration::from_secs(10);
+        // The job runs outside any async runtime, as it does in the program.
+        let stop = |endpoint: Endpoint, key: PathBuf| async move {
+            tokio::task::spawn_blocking(move || std::thread::spawn(move || stop_running_service(&endpoint, &key, patience)).join().unwrap())
+                .await
+                .unwrap()
+        };
+
+        assert_eq!(stop(endpoint.clone(), key.clone()).await, Ok(()), "nothing runs: nothing to stop, no key needed");
+
+        // A service that stops when asked with its key.
+        let token = Token::generate();
+        // Written plainly: as the service writes it on Windows, only
+        // administrators could read it back, and a test is not one.
+        std::fs::write(&key, token.as_str()).unwrap();
+        let mut listener = IpcListener::bind(&endpoint, &PipeAccess::InteractiveUsers).unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (service_token, was_asked) = (token.clone(), asked.clone());
+        tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let (mut rx, mut tx) = split::<_, ClientFrame, ServerFrame>(stream);
+                if handshake::accept(&mut rx, &mut tx, &service_token, "0.1.0").await.is_err() {
+                    continue;
+                }
+                while let Ok(Some(ClientFrame::Request { id, request })) = rx.next().await {
+                    let stop = matches!(request, Request::Shutdown);
+                    tx.send(&ServerFrame::Response { id, result: Ok(Response::Ok) }).await.unwrap();
+                    if stop {
+                        was_asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // Gone, name and all.
+                        return;
+                    }
+                }
+            }
+        });
+        assert!(endpoint.is_in_use());
+        assert_eq!(stop(endpoint.clone(), key.clone()).await, Ok(()));
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst), "asked as the app asks");
+        assert!(!endpoint.is_in_use(), "its name is free for the next");
+
+        // One whose key cannot be read is left alone, and said.
+        let holder = IpcListener::bind(&endpoint, &PipeAccess::InteractiveUsers).unwrap();
+        let refused = stop(endpoint.clone(), dir.join("no-such-key")).await.unwrap_err();
+        assert!(refused.contains("key cannot be read"), "{refused}");
+        drop(holder);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn settings_an_earlier_service_left_are_forgotten_when_the_apps_are_to_be_taken() {
+        let dir = std::env::temp_dir().join(format!("captun-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("captun.toml");
+        assert_eq!(forget_own_settings(&file), Ok(()), "nothing there is fine");
+        Config::default().save(&file).unwrap();
+        assert_eq!(forget_own_settings(&file), Ok(()));
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

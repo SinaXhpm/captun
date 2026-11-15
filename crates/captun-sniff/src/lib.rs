@@ -8,7 +8,7 @@ mod reader;
 pub mod test_support;
 mod tls;
 
-pub use http::{HttpRequestHead, parse_http_request};
+pub use http::{HttpRequestHead, LEFT_OUT, head_without_secrets, parse_http_request, request_headers};
 pub use tls::{ClientHello, parse_client_hello};
 
 /// How many bytes a caller should be willing to buffer before giving up:

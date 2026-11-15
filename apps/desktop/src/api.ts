@@ -3,6 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   AdbDeviceInfo,
   AppInfo,
+  BootService,
+  CaptureBatch,
   ClientProfile,
   ClientView,
   CommandError,
@@ -15,6 +17,7 @@ import type {
   IpcEvent,
   ListsProgress,
   MacAddr,
+  PcapFile,
   Protocol,
   ReverseTetherMethod,
   RuleHits,
@@ -24,6 +27,7 @@ import type {
   TetherOutcome,
   UpdateInfo,
   UsageReport,
+  WebAccess,
 } from "./types";
 
 /** Error thrown by every API call; `message` is the service's text verbatim. */
@@ -87,10 +91,20 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   }
 }
 
-/** Saves `text` as `<name>.csv` through the browser's own download. */
-function download(name: string, text: string): string {
-  const file = `${name.replace(/[^\w .-]+/g, "").trim() || "captun-export"}.csv`;
-  const url = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
+/** The kinds of file an export is saved as. A pcap (for Wireshark) is given in base64. */
+export type ExportKind = "csv" | "json" | "pcap";
+
+const EXPORT_TYPES: Record<ExportKind, string> = {
+  csv: "text/csv;charset=utf-8",
+  json: "application/json",
+  pcap: "application/vnd.tcpdump.pcap",
+};
+
+/** Saves `text` as `<name>.<kind>` through the browser's own download. */
+function download(name: string, text: string, kind: ExportKind): string {
+  const file = `${name.replace(/[^\w .-]+/g, "").trim() || "captun-export"}.${kind}`;
+  const body = kind === "pcap" ? Uint8Array.from(atob(text), (c) => c.charCodeAt(0)) : text;
+  const url = URL.createObjectURL(new Blob([body], { type: EXPORT_TYPES[kind] }));
   const link = document.createElement("a");
   link.href = url;
   link.download = file;
@@ -175,14 +189,29 @@ export const api = {
     call<RuleTestResult>("test_rules", { target, device, port, protocol }),
   /** Data use between each two neighbouring `bounds` (ms), by `device` or all, and per device (in each stretch too with `byDevice`). */
   getUsage: (bounds: number[], device: MacAddr | null, byDevice = false) => call<UsageReport>("get_usage", { bounds, device, byDevice }),
-  /** Saves an export (CSV text) in the Downloads folder; returns where it went. */
-  saveExport: (name: string, text: string) => (isWeb ? Promise.resolve(download(name, text)) : call<string>("save_export", { name, text })),
+  /** Saves an export (CSV or JSON text, or a pcap in base64) in the Downloads folder; returns where it went. */
+  saveExport: (name: string, text: string, kind: ExportKind = "csv") =>
+    isWeb ? Promise.resolve(download(name, text, kind)) : call<string>("save_export", { name, text, kind }),
   /** Shows the export saved last in the file manager (the browser shows its own downloads). */
   showExport: () => (isWeb ? Promise.resolve() : call<void>("show_export")),
   /** Starts a device's data allowance over now. */
   resetQuota: (mac: MacAddr) => call<void>("reset_quota", { mac }),
   /** Gives a device `mb` more megabytes in this period of its allowance. */
   addQuota: (mac: MacAddr, mb: number) => call<void>("add_quota", { mac, mb }),
+  /** The recorded connections the service still has, oldest first; empty while it is not running. */
+  getCapture: () => call<CaptureBatch>("get_capture"),
+  /** Forgets every recorded connection the service has. */
+  clearCapture: () => call<void>("clear_capture"),
+  /** A file for Wireshark of these connections' openings (every one kept when empty). */
+  capturePcap: (ids: number[]) => call<PcapFile>("capture_pcap", { ids }),
+  /** How the web version beside the native app stands and where other devices open it (the native app only). */
+  webAccess: () => call<WebAccess>("web_access"),
+  /** Sets the web version's admin password from the native app; everyone signed in has to sign in again. */
+  setWebPassword: (password: string) => call<void>("set_web_password", { password }),
+  /** Whether Captun's service is set to start with the computer (the native app only). */
+  bootService: () => call<BootService>("boot_service"),
+  /** Sets that, or takes it away; the system asks for an administrator first. Answers how it stands afterwards. */
+  setBootService: (enable: boolean) => call<BootService>("set_boot_service", { enable }),
 };
 
 // ---- Events: Tauri's in the native app, one event stream in a browser ----
@@ -230,6 +259,12 @@ function webListen<T>(set: Set<(payload: T) => void>, handler: (payload: T) => v
 export function onConnection(handler: (status: ConnectionStatus) => void): Promise<Unlisten> {
   if (isWeb) return webListen(webHandlers.connection, handler);
   return listen<ConnectionStatus>("connection", (e) => handler(e.payload));
+}
+
+/** Told when what the native app shows of its web version changed (never in a browser). */
+export function onWebAccess(handler: () => void): Promise<Unlisten> {
+  if (isWeb) return Promise.resolve(() => {});
+  return listen("web-access", () => handler());
 }
 
 export function onIpcEvent(handler: (event: IpcEvent) => void): Promise<Unlisten> {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clear-capture"
+description = "Enables the clear_capture command without any pre-configured scope."
+commands.allow = ["clear_capture"]
+
+[[permission]]
+identifier = "deny-clear-capture"
+description = "Denies the clear_capture command without any pre-configured scope."
+commands.deny = ["clear_capture"]

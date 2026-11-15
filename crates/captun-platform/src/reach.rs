@@ -61,6 +61,10 @@ pub struct ReachConfig {
     /// router can always address the router itself: keeping them apart needs
     /// a network of their own, a bridge or VLAN.)
     pub also_way_out: bool,
+    /// The port of Captun's web version, when the devices may open it: let
+    /// through at this computer's address on their network (`gateway`)
+    /// while the rest of this computer stays as closed as `reach` says.
+    pub web_port: Option<u16>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -265,7 +269,10 @@ pub(crate) fn local_filter(config: &ReachConfig) -> Option<String> {
         let mut to: Vec<String> = addresses.iter().map(|a| format!("ip.DstAddr == {a}")).collect();
         to.push(format!("(ip.DstAddr >= {} and ip.DstAddr <= {})", Ipv4Addr::new(127, 0, 0, 0), Ipv4Addr::new(127, 255, 255, 255)));
         to.push(format!("ip.DstAddr >= {}", Ipv4Addr::new(224, 0, 0, 0)));
-        let needed = format!("(udp.DstPort == 67 or (ip.DstAddr == {} and (udp.DstPort == 53 or tcp.DstPort == 53)))", config.gateway);
+        // And Captun's web version there, when the devices may open it.
+        let web = config.web_port.map(|port| format!(" or tcp.DstPort == {port}")).unwrap_or_default();
+        let needed =
+            format!("(udp.DstPort == 67 or (ip.DstAddr == {} and (udp.DstPort == 53 or tcp.DstPort == 53{web})))", config.gateway);
         refused.push(format!("(({}) and {})", to.join(" or "), unless(&needed)));
     }
     if !config.reach.home_network {
@@ -349,19 +356,27 @@ fn powershell(script: String) -> Argv {
 }
 
 /// Opens Windows Firewall to the devices' network, for this computer's
-/// address there only. Returns `(apply, cleanup)`.
+/// address there only: all of it when they may reach this computer, else
+/// only the port of Captun's web version when they may open that. `None`
+/// when they may do neither. Returns `(apply, cleanup)`; one rule per
+/// network, under the same name either way.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn firewall_steps(config: &ReachConfig) -> (Vec<Argv>, Vec<Argv>) {
+fn firewall_steps(config: &ReachConfig) -> Option<(Vec<Argv>, Vec<Argv>)> {
+    let (what, only) = if config.reach.this_computer {
+        ("reach this computer", String::new())
+    } else {
+        ("open Captun in a browser", format!(" -Protocol TCP -LocalPort {}", config.web_port?))
+    };
     let name = firewall_rule(config.subnet);
     let apply = powershell(format!(
         "Remove-NetFirewallRule -DisplayName '{name}' -ErrorAction SilentlyContinue; \
          New-NetFirewallRule -DisplayName '{name}' -Group '{FIREWALL_GROUP}' \
-         -Description 'Lets devices on a network Captun shares reach this computer. Removed when sharing stops.' \
-         -Direction Inbound -Action Allow -Profile Any -LocalAddress {} -RemoteAddress {} -ErrorAction Stop | Out-Null",
+         -Description 'Lets devices on a network Captun shares {what}. Removed when sharing stops.' \
+         -Direction Inbound -Action Allow -Profile Any{only} -LocalAddress {} -RemoteAddress {} -ErrorAction Stop | Out-Null",
         config.gateway, config.subnet
     ));
     let cleanup = powershell(format!("Remove-NetFirewallRule -DisplayName '{name}' -ErrorAction SilentlyContinue"));
-    (vec![apply], vec![cleanup])
+    Some((vec![apply], vec![cleanup]))
 }
 
 #[cfg(windows)]
@@ -393,8 +408,7 @@ mod windows {
             }
         }
         let mut guard = ReachGuard { _drops: drops, cleanup: Vec::new(), warning: None };
-        if config.reach.this_computer {
-            let (apply, cleanup) = firewall_steps(config);
+        if let Some((apply, cleanup)) = firewall_steps(config) {
             match run_all(&apply) {
                 Ok(()) => guard.cleanup = cleanup,
                 Err(e) => warnings.push(format!(
@@ -463,6 +477,10 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
         apply.push(rule(&["-d", &gateway, "-p", "udp", "--dport", "53", "-j", "RETURN"]));
         apply.push(rule(&["-d", &gateway, "-p", "tcp", "--dport", "53", "-j", "RETURN"]));
         if !reach.this_computer {
+            // Captun's web version, when the devices may open it.
+            if let Some(port) = config.web_port {
+                apply.push(rule(&["-d", &gateway, "-p", "tcp", "--dport", &port.to_string(), "-j", "RETURN"]));
+            }
             apply.push(rule(&["-j", "DROP"]));
         } else {
             apply.push(rule(&["-d", &subnet, "-j", "RETURN"]));
@@ -590,7 +608,13 @@ mod tests {
             own_addresses: vec![Ipv4Addr::new(192, 168, 1, 50), Ipv4Addr::new(192, 168, 137, 1)],
             reach: LocalReach { this_computer, each_other, home_network },
             also_way_out: false,
+            web_port: None,
         }
+    }
+
+    /// The same, with devices allowed to open Captun's web version.
+    fn with_web(this_computer: bool, each_other: bool, home_network: bool) -> ReachConfig {
+        ReachConfig { web_port: Some(7373), ..config(this_computer, each_other, home_network) }
     }
 
     #[test]
@@ -667,7 +691,8 @@ mod tests {
 
     #[test]
     fn the_firewall_opens_for_this_computers_address_on_that_network_only() {
-        let (apply, cleanup) = firewall_steps(&config(true, true, true));
+        assert_eq!(firewall_steps(&config(false, true, true)), None, "kept off this computer: nothing is opened");
+        let (apply, cleanup) = firewall_steps(&config(true, true, true)).unwrap();
         // By its full path, never a name Windows would look for next to the
         // service first.
         let powershell = crate::tools::system_tool(crate::tools::POWERSHELL);
@@ -677,6 +702,39 @@ mod tests {
         assert!(script.contains("-LocalAddress 192.168.137.1 -RemoteAddress 192.168.137.0/24"), "{script}");
         assert!(script.starts_with("Remove-NetFirewallRule -DisplayName 'Captun devices 192.168.137.0/24'"), "replaces a leftover: {script}");
         assert!(cleanup[0].1.last().unwrap().contains("Remove-NetFirewallRule -DisplayName 'Captun devices 192.168.137.0/24'"));
+        assert!(!script.contains("-LocalPort"), "all of this computer: {script}");
+    }
+
+    /// Devices kept off this computer may still be let through to Captun's
+    /// web version: its port alone, at this computer's address on their
+    /// network, in the system's rules and in Windows Firewall.
+    #[test]
+    fn the_web_version_alone_can_be_opened_to_devices() {
+        let filter = local_filter(&with_web(false, true, true)).unwrap();
+        assert!(
+            filter.contains("(ip.DstAddr == 192.168.137.1 and (udp.DstPort == 53 or tcp.DstPort == 53 or tcp.DstPort == 7373))"),
+            "{filter}"
+        );
+        assert!(!local_filter(&config(false, true, true)).unwrap().contains("7373"), "only when asked for");
+
+        let (apply, cleanup) = firewall_steps(&with_web(false, true, true)).unwrap();
+        let script = apply[0].1.last().unwrap();
+        assert!(script.contains("-Profile Any -Protocol TCP -LocalPort 7373 -LocalAddress 192.168.137.1 -RemoteAddress 192.168.137.0/24"), "{script}");
+        assert!(script.contains("-DisplayName 'Captun devices 192.168.137.0/24' -Group 'Captun devices'"), "lifted like the other: {script}");
+        assert_eq!(cleanup.len(), 1);
+        // With this computer open to them anyway, the one rule covers it.
+        let open = firewall_steps(&with_web(true, true, true)).unwrap().0;
+        assert!(!open[0].1.last().unwrap().contains("-LocalPort"));
+
+        let ((apply, _), (apply6, _)) = linux_steps(&with_web(false, true, true));
+        let rules: Vec<String> = apply.iter().map(|(_, a)| a.join(" ")).collect();
+        let web = rules.iter().position(|r| r == "-A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p tcp --dport 7373 -j RETURN");
+        let drop = rules.iter().position(|r| r == "-A CAPTUN-IN-192-168-137-0 -j DROP");
+        assert!(web.is_some() && web < drop, "let through before the rest is dropped: {rules:?}");
+        assert!(!apply6.iter().any(|(_, a)| a.join(" ").contains("7373")), "it listens on IPv4 only");
+        // Not said twice where this computer is open to them anyway.
+        let ((apply, _), _) = linux_steps(&with_web(true, true, false));
+        assert!(!apply.iter().any(|(_, a)| a.join(" ").contains("7373")));
     }
 
     #[test]
@@ -951,6 +1009,25 @@ mod tests {
                 assert_eq!(actual, expected, "{name} with {:?}", config.reach);
             }
         }
+        // Devices let through to Captun's web version reach its port at
+        // their gateway, and nothing else of this computer because of it.
+        for mask in 0..8u8 {
+            let config = with_web(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            let kept_out = !config.reach.this_computer;
+            let cases = [
+                ("the web version at the gateway", tcp(DEV, "192.168.137.1", 7373), false),
+                ("the same port over UDP", udp(DEV, "192.168.137.1", 7373), kept_out),
+                ("the same port at another address of this computer", tcp(DEV, "192.168.1.50", 7373), kept_out || !config.reach.home_network),
+                ("the next port", tcp(DEV, "192.168.137.1", 7374), kept_out),
+                ("file sharing on this computer", tcp(DEV, "192.168.137.1", 445), kept_out),
+                ("DNS at the gateway", udp(DEV, "192.168.137.1", 53), false),
+            ];
+            for (name, packet, expected) in cases {
+                let Some(actual) = dropped(&config, &packet, Layer::Local) else { return };
+                assert_eq!(actual, expected, "{name} with {:?} and the web version open", config.reach);
+            }
+        }
+
         // This computer's own packets to devices are never touched.
         let reply = udp("192.168.137.1", DEV, 50_000);
         let blocked = config(false, false, false);
@@ -979,7 +1056,7 @@ mod tests {
     fn every_windows_rule_compiles() {
         use crate::divert::{Layer, check_filter};
         for mask in 0..8u8 {
-            let mut config = config(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            let mut config = with_web(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
             config.own_addresses = (1..=MAX_OWN_ADDRESSES as u8).map(|i| Ipv4Addr::new(10, 9, 8, i)).collect();
             for (filter, layer) in
                 [(local_filter(&config), Layer::Local), (forward_filter(&config), Layer::Forward), (ipv6_filter(&config), Layer::Local)]

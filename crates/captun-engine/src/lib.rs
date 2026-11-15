@@ -9,9 +9,9 @@
 //! userspace TCP stacks (smoltcp, in [`tcp`]) run side by side ([`shard`]),
 //! which answer for every address and recover lost packets on their own
 //! timers, UDP through a table of flows ([`udp`]). [`serve_inbound`] drives
-//! the same path from a local SOCKS5/HTTP proxy port instead of a packet
-//! device, for traffic that arrives already proxied — most notably a phone's
-//! system proxy during reverse tethering.
+//! the same path from a SOCKS5/HTTP proxy port instead of a packet device,
+//! for traffic that arrives already proxied: a phone's system proxy during
+//! reverse tethering, and the proxy server other devices are pointed at.
 
 mod control;
 mod dispatch;
@@ -29,7 +29,9 @@ mod udp;
 mod engine_tests;
 
 pub use control::FlowControl;
-pub use dispatch::{Dispatcher, FlowAction, FlowRequest, Forward, SourceKey};
+pub use captun_sniff::{ClientHello, Detected, HttpRequestHead};
+pub use dispatch::{Dispatcher, FlowAction, FlowBytes, FlowRecord, FlowRequest, Forward, Opening, SourceKey};
 pub use engine::{EngineHandle, PacketDevice, run};
-pub use inbound::{InboundConfig, InboundProtocols, serve_inbound};
+pub use flow::is_dial_error;
+pub use inbound::{Accepts, InboundClient, InboundConfig, InboundLogin, InboundProtocols, Resolve, Resolving, serve_inbound};
 pub use meter::{CounterSnapshot, Counters, Direction, FlowMeter, TrafficMeter};

@@ -19,13 +19,16 @@ use captun_core::{
     domain::{is_valid_hostname, normalize_domain},
     time::now_millis,
 };
-use captun_engine::{Dispatcher, FlowAction, FlowRequest, Forward, SourceKey};
-use captun_ipc::{ConnectionOutcome, ErrorCode, IpcError, LookupOutcome, RuleTestResult, RuleVerdict};
+use captun_engine::{Detected, Dispatcher, FlowAction, FlowRecord, FlowRequest, Forward, Opening, SourceKey};
+use captun_ipc::{
+    CapturedFlow, ConnectionOutcome, ErrorCode, FlowState, IpcError, LookupOutcome, NameSource, RuleTestResult, RuleVerdict,
+};
 use captun_platform::neighbors::Snapshot;
 use captun_policy::{Admission, Decision, FlowContext, LocalTime, Lookup, PolicyEngine, Verdict};
 use tracing::warn;
 
 use crate::{
+    capture,
     hub::{Hub, lock},
     local_dns::LocalDns,
 };
@@ -112,6 +115,142 @@ impl Dispatcher for PolicyDispatcher {
     fn source_key(&self, ip: IpAddr) -> SourceKey {
         self.0.upgrade().and_then(|hub| admitted_device_at(&hub, ip)).map_or(SourceKey::Unlisted, SourceKey::Device)
     }
+
+    fn records(&self, client_ip: IpAddr) -> bool {
+        self.0.upgrade().is_some_and(|hub| records(&hub, || hub.device_at(client_ip)))
+    }
+
+    fn record(
+        &self,
+        request: &FlowRequest<'_>,
+        opening: Opening<'_>,
+        action: &FlowAction,
+        device: Option<MacAddr>,
+    ) -> Option<Box<dyn FlowRecord>> {
+        record_flow(&self.0.upgrade()?, request, opening, action, device)
+    }
+}
+
+/// Whether the connections of the device `device` names are recorded for
+/// the Capture page. Asks for the device only when some device's are.
+pub(crate) fn records(hub: &Hub, device: impl FnOnce() -> Option<MacAddr>) -> bool {
+    let policy = hub.policy();
+    policy.captures_any() && device().is_some_and(|mac| policy.captures(&mac))
+}
+
+/// Notes a recorded device's flow for the Capture page, as it was decided;
+/// gives what the engine tells how it goes on, for one let through. Flows to
+/// the hub's own DNS are left out: those lookups are in the lookup log.
+pub(crate) fn record_flow(
+    hub: &Arc<Hub>,
+    request: &FlowRequest<'_>,
+    opening: Opening<'_>,
+    action: &FlowAction,
+    device: Option<MacAddr>,
+) -> Option<Box<dyn FlowRecord>> {
+    if hub.local_dns_for(request.destination).is_some() {
+        return None;
+    }
+    let explained = explain(hub, request, action, device);
+    let (host, port) = capture::host_and_port(request.destination);
+    let (name, name_from) = match (request.domain, request.destination) {
+        (Some(name), _) => {
+            let from = match opening.detected {
+                Some(Detected::Http(_)) => NameSource::Http,
+                _ => NameSource::Tls,
+            };
+            (Some(name.to_owned()), Some(from))
+        }
+        (None, TargetAddr::Domain(name, _)) => (Some(name.clone()), Some(NameSource::Proxy)),
+        // The name the device looked the address up by, just before.
+        (None, TargetAddr::Ip(addr)) => match device.and_then(|mac| hub.name_for(mac, addr.ip())) {
+            Some(name) => (Some(name.to_string()), Some(NameSource::Lookup)),
+            None => (None, None),
+        },
+    };
+    let (tls, http) = capture::opening_parts(opening.detected, opening.bytes);
+    let refused = !matches!(action, FlowAction::Forward(_));
+    let now = now_millis();
+    let flow = CapturedFlow {
+        id: 0,
+        at_ms: now,
+        client: device,
+        client_ip: request.client_ip.to_canonical(),
+        protocol: request.protocol,
+        host,
+        port,
+        name,
+        name_from,
+        tls,
+        http,
+        verdict: explained.verdict,
+        reason: explained.reason,
+        rule: explained.rule,
+        outbound: explained.outbound,
+        state: if refused { FlowState::Refused } else { FlowState::Open },
+        dial_ms: None,
+        ended_ms: refused.then_some(now),
+        sent: 0,
+        received: 0,
+        error: None,
+        opening: 0,
+    };
+    let id = hub.capture.add(flow, opening.bytes);
+    (!refused).then(|| Box::new(capture::Recorded { capture: hub.capture.clone(), id }) as Box<dyn FlowRecord>)
+}
+
+/// Why a flow was decided as it was, for the Capture page.
+struct Explained {
+    verdict: RuleVerdict,
+    /// What stopped it, in a few plain words.
+    reason: Option<String>,
+    /// The rule that decided, by its name.
+    rule: Option<String>,
+    /// The outbound that carries it.
+    outbound: Option<EgressId>,
+}
+
+/// Explains `action`, the decision on a flow of `device`: what stopped it,
+/// or the rule and the outbound that let it through. Counts no rule hit.
+fn explain(hub: &Hub, request: &FlowRequest<'_>, action: &FlowAction, device: Option<MacAddr>) -> Explained {
+    let policy = hub.policy();
+    let config = hub.config();
+    let rule_name = |index: usize| {
+        config.rules.get(index).map(|rule| rule.name.clone().unwrap_or_else(|| format!("Rule {}", index + 1)))
+    };
+    let decided_by = |mac: MacAddr| decide_flow(hub, &policy, mac, request);
+    let verdict = match action {
+        FlowAction::Forward(_) => RuleVerdict::Allow,
+        FlowAction::Drop => RuleVerdict::Deny,
+        FlowAction::Reject => RuleVerdict::Reject,
+    };
+    if let FlowAction::Forward(forward) = action {
+        let rule = device.and_then(|mac| decided_by(mac).rule).and_then(rule_name);
+        return Explained { verdict, reason: None, rule, outbound: Some(forward.outbound.id().clone()) };
+    }
+    let words = |text: &str| Some(text.to_owned());
+    let (reason, rule) = match device {
+        _ if refused_locally(hub, request) => (words("it may not reach this computer or other devices"), None),
+        None => (words("device not known yet; it is let in moments later"), None),
+        Some(mac) => match policy.admission(&mac) {
+            Admission::Quarantined => (words("waiting for approval"), None),
+            Admission::Blocked => (words("device blocked"), None),
+            Admission::Paused => (words("device paused"), None),
+            Admission::OverLimit => (words("over the device limit"), None),
+            Admission::OverQuota => (words("data allowance used up"), None),
+            Admission::Allowed => {
+                let decision = decided_by(mac);
+                let rule = decision.rule.and_then(rule_name);
+                let reason = match (decision.verdict, request.protocol) {
+                    (Verdict::Deny | Verdict::Reject, _) => "stopped by a rule",
+                    (Verdict::Allow, Protocol::Udp) => "its outbound does not carry UDP (games and calls)",
+                    (Verdict::Allow, Protocol::Tcp) => "its outbound is not there",
+                };
+                (words(reason), rule)
+            }
+        },
+    };
+    Explained { verdict, reason, rule, outbound: None }
 }
 
 /// The device at `ip` when the device list has it online and lets it in: not
@@ -249,14 +388,15 @@ impl Neighbors {
 /// covers what reaches the engine anyway, such as a phone on USB asking its
 /// proxy for them. Refused out loud, so apps give up at once.
 pub(crate) fn refused_locally(hub: &Hub, request: &FlowRequest<'_>) -> bool {
+    let tcp_port = |port: u16| (request.protocol == Protocol::Tcp).then_some(port);
     match request.destination {
-        TargetAddr::Ip(destination) => hub.reach_view().refuses(request.client_ip, destination.ip()),
+        TargetAddr::Ip(destination) => hub.reach_view().refuses(request.client_ip, destination.ip(), tcp_port(destination.port())),
         // A name asked of a proxy. Some apps write an address as a name, and
         // "localhost" always means this computer's loopback.
-        TargetAddr::Domain(name, _) => {
+        TargetAddr::Domain(name, port) => {
             let name = name.trim_end_matches('.').trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
             match name.parse::<IpAddr>() {
-                Ok(ip) => hub.reach_view().refuses(request.client_ip, ip),
+                Ok(ip) => hub.reach_view().refuses(request.client_ip, ip, tcp_port(*port)),
                 Err(_) => name == "localhost" || name.ends_with(".localhost"),
             }
         }
@@ -1624,5 +1764,69 @@ mod tests {
         assert_eq!(read("[2001:db8::1]8080"), "nothing");
         assert_eq!(read("a:b:c"), "nothing");
         assert_eq!(read("exa mple.com"), "nothing");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_devices_flows_are_noted_with_why() {
+        let mut config = Config::from_toml(CONFIG).unwrap();
+        config.client_mut(device(1)).capture = true;
+        config.client_mut(device(2)).capture = true;
+        let devices = [("10.0.0.5", "02:00:00:00:00:01"), ("10.0.0.6", "02:00:00:00:00:02"), ("10.0.0.7", "02:00:00:00:00:03")];
+        let hub = hub_of(config, &devices);
+        let dispatcher = PolicyDispatcher::new(&hub);
+        assert!(dispatcher.records(ip("10.0.0.5")) && dispatcher.records(ip("10.0.0.6")));
+        assert!(!dispatcher.records(ip("10.0.0.7")), "not asked for");
+        assert!(!dispatcher.records(ip("192.0.2.99")), "no device");
+
+        let hello = captun_sniff::test_support::client_hello_record(Some("example.org"), &["h2", "http/1.1"]);
+        let captun_sniff::Sniff::Found(tls) = captun_sniff::sniff(&hello) else { panic!("not a ClientHello") };
+        // Decides a flow as the engine does and notes it; the entry noted.
+        let note = |from: &str, protocol: Protocol, to: &str, detected: Option<&Detected>, bytes: &[u8]| {
+            let destination: TargetAddr = to.parse().unwrap();
+            let request = FlowRequest {
+                client_ip: ip(from),
+                protocol,
+                destination: &destination,
+                domain: detected.and_then(Detected::host),
+            };
+            let (action, device) = dispatcher.dispatch_device(&request);
+            let record = dispatcher.record(&request, Opening { bytes, detected }, &action, device);
+            (record, hub.capture.all().flows.last().cloned().unwrap())
+        };
+
+        let (record, https) = note("10.0.0.5", Protocol::Tcp, "1.1.1.1:443", Some(&tls), &hello);
+        assert_eq!((https.verdict, https.state, https.outbound.as_ref().map(EgressId::as_str)), (RuleVerdict::Allow, FlowState::Open, Some("http")));
+        assert_eq!((https.name.as_deref(), https.name_from), (Some("example.org"), Some(NameSource::Tls)));
+        assert_eq!(https.tls.as_ref().map(|t| t.alpn.clone()), Some(vec!["h2".to_owned(), "http/1.1".to_owned()]));
+        assert_eq!((https.host.as_str(), https.port, https.opening as usize), ("1.1.1.1", 443, hello.len()));
+        let record = record.expect("a flow let through is told how it goes");
+        record.ended(None);
+        assert_eq!(hub.capture.all().flows.last().unwrap().state, FlowState::Ended);
+
+        let (record, mail) = note("10.0.0.5", Protocol::Tcp, "1.1.1.1:25", None, b"");
+        assert!(record.is_none(), "a refused flow ends there");
+        assert_eq!((mail.verdict, mail.state), (RuleVerdict::Reject, FlowState::Refused));
+        assert_eq!((mail.reason.as_deref(), mail.rule.as_deref()), (Some("stopped by a rule"), Some("Rule 1")));
+        assert!(mail.ended_ms.is_some());
+
+        let (_, quic) = note("10.0.0.5", Protocol::Udp, "1.1.1.1:443", None, b"");
+        assert_eq!(quic.reason.as_deref(), Some("its outbound does not carry UDP (games and calls)"));
+
+        let (_, blocked) = note("10.0.0.6", Protocol::Tcp, "1.1.1.1:443", None, b"");
+        assert_eq!((blocked.verdict, blocked.reason.as_deref()), (RuleVerdict::Deny, Some("device blocked")));
+
+        // A connection that does not say its name: the one looked up.
+        hub.learn_name(device(1), "chat.example", &[ip("9.9.9.9")]);
+        let (_, call) = note("10.0.0.5", Protocol::Tcp, "9.9.9.9:5222", None, b"");
+        assert_eq!((call.name.as_deref(), call.name_from), (Some("chat.example"), Some(NameSource::Lookup)));
+        assert_eq!(hub.capture.all().flows.len(), 5);
+
+        // Nobody recorded: nothing is looked up or kept.
+        let mut config = (*hub.config()).clone();
+        for profile in &mut config.clients {
+            profile.capture = false;
+        }
+        let quiet = hub_of(config, &devices);
+        assert!(!PolicyDispatcher::new(&quiet).records(ip("10.0.0.5")));
     }
 }

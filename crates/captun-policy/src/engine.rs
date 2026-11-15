@@ -160,6 +160,9 @@ struct Resolved {
     dns_upstream: String,
     limit: Option<RateLimit>,
     inspect_tls: bool,
+    /// Its connections are recorded: the admin asked for it, or its HTTPS
+    /// is inspected.
+    captured: bool,
 }
 
 #[derive(Debug)]
@@ -178,6 +181,8 @@ pub struct PolicyEngine {
     paused: HashSet<MacAddr>,
     /// How often each rule decided, one counter per entry of `config.rules`.
     hits: Arc<HitCounters>,
+    /// Some station's connections are recorded.
+    captured_any: bool,
 }
 
 impl PolicyEngine {
@@ -191,12 +196,13 @@ impl PolicyEngine {
     /// adds nothing to its rule.
     pub fn build(config: &Config, lists: &Lists) -> Self {
         let tls = &config.tls_inspection;
-        let clients = config
+        let clients: HashMap<MacAddr, Resolved> = config
             .clients
             .iter()
             .map(|profile| {
                 let group = profile.group.as_deref().and_then(|id| config.group(id));
                 let consented = profile.tls_consent.is_some_and(|c| c.terms_version == tls.terms_version);
+                let inspect_tls = tls.enabled && profile.inspect_tls && consented;
                 let resolved = Resolved {
                     state: profile.state,
                     group: profile.group.clone(),
@@ -213,7 +219,8 @@ impl PolicyEngine {
                     limit: profile.limit.or_else(|| group.and_then(|g| g.limit)),
                     // All three gates: the global switch, the admin's per-station
                     // toggle, and the station user's consent to the current terms.
-                    inspect_tls: tls.enabled && profile.inspect_tls && consented,
+                    inspect_tls,
+                    captured: profile.capture || inspect_tls,
                 };
                 (profile.mac, resolved)
             })
@@ -240,9 +247,11 @@ impl PolicyEngine {
             })
             .collect();
 
+        let captured_any = clients.values().any(|c| c.captured);
         Self {
             rules,
             clients,
+            captured_any,
             default_egress: config.network.default_egress.clone(),
             default_dns: config.dns.default_upstream.clone(),
             quarantine: config.network.quarantine_new_clients,
@@ -329,6 +338,18 @@ impl PolicyEngine {
 
     pub fn inspects_tls(&self, client: &MacAddr) -> bool {
         self.clients.get(client).is_some_and(|c| c.inspect_tls)
+    }
+
+    /// Whether the station's connections are recorded for the Capture page:
+    /// the admin asked for it, or its HTTPS is inspected.
+    pub fn captures(&self, client: &MacAddr) -> bool {
+        self.clients.get(client).is_some_and(|c| c.captured)
+    }
+
+    /// Whether any station's connections are recorded, so a flow from a
+    /// station that is not need not be looked up at all.
+    pub fn captures_any(&self) -> bool {
+        self.captured_any
     }
 
     pub fn group_of(&self, client: &MacAddr) -> Option<&str> {
@@ -564,6 +585,25 @@ mod tests {
         assert!(!e.inspects_tls(&mac(1)), "consent was given to outdated terms");
         assert!(e.inspects_tls(&mac(2)));
         assert!(!e.inspects_tls(&mac(9)));
+    }
+
+    #[test]
+    fn connections_are_recorded_when_asked_or_inspected() {
+        // Device 2's HTTPS is inspected: its connections are recorded too.
+        let e = engine();
+        assert!(e.captures_any());
+        assert!(!e.captures(&mac(1)), "its consent is to outdated terms: not inspected");
+        assert!(e.captures(&mac(2)));
+        assert!(!e.captures(&mac(3)) && !e.captures(&mac(9)));
+
+        let mut config = Config::from_toml(CONFIG).unwrap();
+        config.tls_inspection.enabled = false;
+        assert!(!PolicyEngine::new(&config).captures_any(), "nothing inspected, nothing asked for");
+        config.client_mut(mac(3)).capture = true;
+        let e = PolicyEngine::new(&config);
+        assert!(e.captures_any() && e.captures(&mac(3)) && !e.captures(&mac(2)));
+        // Only a recorded device's own setting is written out.
+        assert!(config.to_toml().unwrap().matches("capture = true").count() == 1);
     }
 
     #[test]

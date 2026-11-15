@@ -156,6 +156,12 @@ pub(crate) async fn call(service: &Service, command: &str, args: &Map<String, Va
             let mb: u64 = arg(args, "mb")?;
             ask!(Request::AddQuota { mac, mb }, Response::Ok => ())
         }
+        "get_capture" => ask!(Request::GetCapture, Response::Capture(batch) => batch),
+        "clear_capture" => ask!(Request::ClearCapture, Response::Ok => ()),
+        "capture_pcap" => {
+            let ids: Option<Vec<u64>> = arg(args, "ids")?;
+            ask!(Request::CapturePcap { ids: ids.unwrap_or_default() }, Response::Pcap(file) => file)
+        }
         // Answered here: they need no rights and the service may be away.
         "hotspot_support" => {
             let support = tokio::task::spawn_blocking(captun_platform::hotspot_support)

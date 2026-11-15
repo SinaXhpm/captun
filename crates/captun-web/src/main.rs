@@ -51,6 +51,16 @@ struct Args {
     /// once and signs everyone out. Run it as the web version's account.
     #[arg(long)]
     set_password: bool,
+    /// Answer only devices on this computer's own networks: an address
+    /// from the internet is turned away before anything is read from it.
+    /// The native app starts the web version this way.
+    #[arg(long)]
+    local_only: bool,
+    /// Stop when standard input closes. The program that started this one
+    /// (the native app) holds its other end, so the web version never
+    /// outlives it, however that program ends.
+    #[arg(long)]
+    stop_with_parent: bool,
 }
 
 #[tokio::main]
@@ -95,6 +105,7 @@ async fn main() -> anyhow::Result<()> {
         service,
         assets: args.assets.unwrap_or_else(default_assets),
         hostnames: hostnames.clone(),
+        local_only: args.local_only,
     });
     let mut tls = None;
     for addr in &args.listen {
@@ -107,13 +118,47 @@ async fn main() -> anyhow::Result<()> {
         } else {
             None
         };
-        let listener = TcpListener::bind(addr).await.with_context(|| format!("cannot listen on {addr}"))?;
+        let listener = TcpListener::bind(addr).await.map_err(|e| listen_error(*addr, &e))?;
         info!(%addr, https = secure, "web version listening");
         tokio::spawn(http::serve(listener, acceptor, state.clone()));
     }
-    shutdown_signal().await;
-    info!("stopping");
+    tokio::select! {
+        () = shutdown_signal() => info!("stopping"),
+        () = parent_gone(), if args.stop_with_parent => info!("the app that started the web version is gone: stopping"),
+    }
     Ok(())
+}
+
+/// Why `addr` cannot be listened on, in words the app can show as they are.
+fn listen_error(addr: SocketAddr, e: &std::io::Error) -> anyhow::Error {
+    if e.kind() == std::io::ErrorKind::AddrInUse {
+        anyhow::anyhow!("port {} is taken by another program", addr.port())
+    } else {
+        anyhow::anyhow!("cannot listen on port {}: {e}", addr.port())
+    }
+}
+
+/// Returns once standard input has closed: the program holding its other
+/// end has ended, or closed it to say stop.
+async fn parent_gone() {
+    let (gone, wait) = tokio::sync::oneshot::channel::<()>();
+    // Reading standard input blocks, so on a thread of its own. Whatever
+    // arrives is not looked at.
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut unread = [0u8; 256];
+        loop {
+            match stdin.read(&mut unread) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = gone.send(());
+    });
+    let _ = wait.await;
 }
 
 async fn shutdown_signal() {

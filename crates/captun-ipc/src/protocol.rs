@@ -120,6 +120,17 @@ pub enum Request {
     ResetQuota { mac: MacAddr },
     /// Gives a device `mb` more megabytes for this period of its allowance.
     AddQuota { mac: MacAddr, mb: u64 },
+    /// The recorded devices' connections the service still has (the Capture
+    /// page), oldest first; new ones come in [`Event::Capture`].
+    GetCapture,
+    /// Forgets every recorded connection the service has.
+    ClearCapture,
+    /// The opening of these recorded connections (all the service has when
+    /// empty), as a file for Wireshark.
+    CapturePcap {
+        #[serde(default)]
+        ids: Vec<u64>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -137,6 +148,8 @@ pub enum Response {
     RuleHits(Vec<RuleHits>),
     RuleTest(Box<RuleTestResult>),
     Usage(UsageReport),
+    Capture(CaptureBatch),
+    Pcap(PcapFile),
 }
 
 /// How often one rule decided since the rules last changed.
@@ -291,6 +304,109 @@ pub struct ServiceStatus {
     /// each other, the home network) is held to the settings right now.
     #[serde(default)]
     pub local_access: LocalAccessStatus,
+    /// Whether other devices can get in to Captun's web version, where the
+    /// native app runs it for them (`web.enabled`).
+    #[serde(default)]
+    pub web_access: WebAccessStatus,
+    /// How the proxy server stands (`proxy.enabled`).
+    #[serde(default)]
+    pub proxy: ProxyStatus,
+    /// Who keeps the settings: the app that started this service, or the
+    /// service itself. The app asks before it hands its own over.
+    #[serde(default)]
+    pub settings: SettingsHome,
+}
+
+/// Who keeps Captun's settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsHome {
+    /// The app that started the service. The service holds them in memory
+    /// only; the app hands its saved ones over whenever it connects and
+    /// saves every change the service accepts.
+    #[default]
+    App,
+    /// The service, in a file of its own, so it runs without the app (one
+    /// that starts with the computer, a server). An app that connects reads
+    /// them from it and never hands its own over.
+    Service,
+    /// The service, which has none of its own yet: it takes the first it is
+    /// given for its own, and only then turns on what they say comes up
+    /// with it.
+    ServiceEmpty,
+}
+
+/// How the proxy server stands, and where other devices find it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyStatus {
+    pub state: ProxyState,
+    /// The port it listens on, or is to, unless it is turned off.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Why it is not running.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// This computer's addresses on its networks, the likeliest first: what
+    /// another device enters as the proxy. Empty while only programs on
+    /// this computer may use it.
+    #[serde(default)]
+    pub addresses: Vec<ProxyAddress>,
+    /// How many devices used it in the last few minutes.
+    #[serde(default)]
+    pub devices: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyState {
+    /// The setting is off.
+    #[default]
+    Off,
+    /// It is being started: the firewall is being opened for it.
+    Starting,
+    /// It answers on its port.
+    Running,
+    /// It could not be started; tried again now and then.
+    Failed,
+}
+
+/// One address of this computer another device can enter as its proxy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyAddress {
+    pub address: IpAddr,
+    /// The network adapter it is on, by the name the system shows.
+    pub adapter: String,
+    pub kind: InterfaceKind,
+    /// On the adapter this computer's own internet comes through.
+    pub main: bool,
+}
+
+/// How the way in to Captun's web version stands for other devices on this
+/// computer's networks. The native app starts the web version once this
+/// says its port is open, so the system's firewall never asks about it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAccessStatus {
+    pub state: WebAccessState,
+    /// The port this is about, unless the setting is off.
+    pub port: Option<u16>,
+    /// Why the firewall could not be opened.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebAccessState {
+    /// The setting is off.
+    #[default]
+    Off,
+    /// The firewall is being opened for it.
+    Opening,
+    /// Other devices can get in: the firewall is open for it, or this
+    /// system has none that is Captun's to open.
+    Open,
+    /// The firewall could not be opened for it: the system decides who gets
+    /// in, and may ask.
+    Failed,
 }
 
 /// Whether the "what devices can reach" settings are in force.
@@ -457,6 +573,14 @@ pub struct ClientView {
     pub limit: Option<RateLimit>,
     pub inspect_tls: bool,
     pub tls_consented: bool,
+    /// Its connections are recorded for the Capture page (asked for by the
+    /// admin; HTTPS inspection records them too).
+    #[serde(default)]
+    pub capture: bool,
+    /// It reaches Captun through the proxy server (`proxy.enabled`), now or
+    /// when it was last seen, rather than on a network Captun shares.
+    #[serde(default)]
+    pub via_proxy: bool,
     /// Locally administered MAC, i.e. a phone's per-network random address.
     pub randomized_mac: bool,
     pub first_seen_ms: u64,
@@ -673,6 +797,146 @@ pub enum Event {
     /// How an update of the online lists goes: when it starts, after each
     /// list, and once more when it is over (`updating` false).
     Lists(ListsProgress),
+    /// Recorded connections that started, changed or ended over a short
+    /// while: a few times a second at most, and only when there are any.
+    Capture(CaptureBatch),
+}
+
+/// Recorded connections, oldest first, and how many more were left out to
+/// keep the batch small (the oldest go first). A connection comes again
+/// whenever it changes: the entry with the same `id` takes the place of
+/// the one before.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureBatch {
+    /// The record these come from: another one than before (the service
+    /// started again, or the record was cleared) means what came before is
+    /// gone, and ids may come again.
+    #[serde(default)]
+    pub run: u64,
+    pub flows: Vec<CapturedFlow>,
+    #[serde(default)]
+    pub dropped: u32,
+}
+
+/// One connection of a device whose connections are recorded (the Capture
+/// page): sent when it is decided, about once a second while it is open
+/// and carries anything, and once more when it ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedFlow {
+    /// The same for every report of one connection while the service runs.
+    pub id: u64,
+    /// When it was opened (ms since the epoch).
+    pub at_ms: u64,
+    pub client: Option<MacAddr>,
+    pub client_ip: IpAddr,
+    pub protocol: Protocol,
+    /// Where the device sent it: an address, or the name it gave a proxy.
+    pub host: String,
+    pub port: u16,
+    /// The website, when known, and how it was learned.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub name_from: Option<NameSource>,
+    /// What the device opened with, when it was recognised.
+    #[serde(default)]
+    pub tls: Option<TlsHello>,
+    #[serde(default)]
+    pub http: Option<HttpHead>,
+    pub verdict: RuleVerdict,
+    /// Why it was stopped, in a few words, when it was.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The rule that decided, by its name.
+    #[serde(default)]
+    pub rule: Option<String>,
+    /// The outbound that carries it, when it is let through.
+    #[serde(default)]
+    pub outbound: Option<EgressId>,
+    pub state: FlowState,
+    /// How long reaching the destination through the outbound took.
+    #[serde(default)]
+    pub dial_ms: Option<u32>,
+    /// When it ended (ms since the epoch).
+    #[serde(default)]
+    pub ended_ms: Option<u64>,
+    /// Bytes the device sent and received over it, so far.
+    #[serde(default)]
+    pub sent: u64,
+    #[serde(default)]
+    pub received: u64,
+    /// How it ended, when not the ordinary way.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// How many of its opening bytes the service keeps for the Wireshark
+    /// file ([`Request::CapturePcap`]); none for UDP.
+    #[serde(default)]
+    pub opening: u32,
+}
+
+/// How a recorded connection's website was learned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameSource {
+    /// The name in its HTTPS opening (SNI).
+    Tls,
+    /// The `Host` of its plain HTTP request.
+    Http,
+    /// The name the device gave a proxy (a phone on USB).
+    Proxy,
+    /// The name the device looked the address up by, just before.
+    Lookup,
+}
+
+/// What an HTTPS connection's opening (the TLS ClientHello) says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsHello {
+    pub sni: Option<String>,
+    /// The protocols offered inside it (`h2`, `http/1.1`).
+    #[serde(default)]
+    pub alpn: Vec<String>,
+    /// Encrypted ClientHello: `sni` is only an outer name then.
+    #[serde(default)]
+    pub ech: bool,
+}
+
+/// A plain HTTP request's head, with the values of headers that carry
+/// passwords or sign-ins left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpHead {
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+}
+
+/// Where a recorded connection stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlowState {
+    /// Let through and still open, or still reaching the destination.
+    Open,
+    /// Over: both sides closed, or one ended it.
+    Ended,
+    /// The destination or the outbound could not be reached, or it broke off.
+    Failed,
+    /// Stopped by the rules or the device's settings.
+    Refused,
+}
+
+/// A file for Wireshark (pcap) of recorded connections' openings: each
+/// rebuilt as the packets that would have carried it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcapFile {
+    /// The file, in base64.
+    pub data: String,
+    /// Connections in it.
+    pub flows: u32,
+    /// Connections asked for but left out: no longer kept, or past what one
+    /// file may hold.
+    pub left_out: u32,
 }
 
 /// Name lookups, oldest first, and how many more were left out to keep the
@@ -751,6 +1015,68 @@ mod tests {
         let old = r#"{"type":"hello","version":1,"token":"00ff"}"#;
         let ClientFrame::Hello { version, nonce } = serde_json::from_str(old).unwrap() else { panic!("wrong frame") };
         assert_eq!((version, nonce.as_str()), (1, ""));
+    }
+
+    #[test]
+    fn the_capture_keeps_its_json_shape() {
+        // As api.ts sends them: the ids may be left out (every one kept).
+        assert_eq!(serde_json::to_string(&Request::GetCapture).unwrap(), r#"{"method":"get_capture"}"#);
+        assert_eq!(serde_json::to_string(&Request::ClearCapture).unwrap(), r#"{"method":"clear_capture"}"#);
+        assert_eq!(
+            serde_json::to_string(&Request::CapturePcap { ids: vec![3, 9] }).unwrap(),
+            r#"{"method":"capture_pcap","params":{"ids":[3,9]}}"#
+        );
+        let Request::CapturePcap { ids } = serde_json::from_str(r#"{"method":"capture_pcap","params":{}}"#).unwrap() else {
+            panic!("wrong request");
+        };
+        assert!(ids.is_empty());
+
+        // As types.ts reads them: snake_case fields, a header as a pair.
+        let flow = CapturedFlow {
+            id: 7,
+            at_ms: 1,
+            client: Some("02:00:00:00:00:01".parse().unwrap()),
+            client_ip: "192.168.137.20".parse().unwrap(),
+            protocol: Protocol::Tcp,
+            host: "93.184.215.14".into(),
+            port: 80,
+            name: Some("example.org".into()),
+            name_from: Some(NameSource::Http),
+            tls: None,
+            http: Some(HttpHead {
+                method: "GET".into(),
+                path: "/".into(),
+                host: Some("example.org".into()),
+                headers: vec![("Cookie".into(), "(left out)".into())],
+            }),
+            verdict: RuleVerdict::Reject,
+            reason: Some("stopped by a rule".into()),
+            rule: Some("No ads".into()),
+            outbound: None,
+            state: FlowState::Refused,
+            dial_ms: None,
+            ended_ms: Some(1),
+            sent: 0,
+            received: 0,
+            error: None,
+            opening: 30,
+        };
+        let event = Event::Capture(CaptureBatch { run: 5, flows: vec![flow], dropped: 0 });
+        assert_eq!(
+            serde_json::to_string(&event).unwrap(),
+            concat!(
+                r#"{"kind":"capture","data":{"run":5,"flows":[{"id":7,"at_ms":1,"client":"02:00:00:00:00:01","client_ip":"192.168.137.20","#,
+                r#""protocol":"tcp","host":"93.184.215.14","port":80,"name":"example.org","name_from":"http","tls":null,"#,
+                r#""http":{"method":"GET","path":"/","host":"example.org","headers":[["Cookie","(left out)"]]},"#,
+                r#""verdict":"reject","reason":"stopped by a rule","rule":"No ads","outbound":null,"state":"refused","#,
+                r#""dial_ms":null,"ended_ms":1,"sent":0,"received":0,"error":null,"opening":30}],"dropped":0}}"#
+            )
+        );
+        let file = Response::Pcap(PcapFile { data: "1MOyoQ==".into(), flows: 1, left_out: 2 });
+        assert_eq!(serde_json::to_string(&file).unwrap(), r#"{"kind":"pcap","data":{"data":"1MOyoQ==","flows":1,"left_out":2}}"#);
+        // A batch from a service before runs were told reads as run 0.
+        let old: CaptureBatch = serde_json::from_str(r#"{"flows":[]}"#).unwrap();
+        assert_eq!((old.run, old.dropped), (0, 0));
     }
 
     #[test]
@@ -899,6 +1225,76 @@ mod tests {
         assert_eq!(event, answer);
         let Event::Lists(back) = serde_json::from_str(&event).unwrap() else { panic!("wrong event") };
         assert_eq!(back, progress);
+    }
+
+    #[test]
+    fn the_web_versions_way_in_keeps_its_json_shape() {
+        // As types.ts reads it.
+        let open = WebAccessStatus { state: WebAccessState::Open, port: Some(7373), error: None };
+        assert_eq!(serde_json::to_string(&open).unwrap(), r#"{"state":"open","port":7373,"error":null}"#);
+        assert_eq!(serde_json::to_string(&WebAccessStatus::default()).unwrap(), r#"{"state":"off","port":null,"error":null}"#);
+        for (state, word) in [(WebAccessState::Opening, "opening"), (WebAccessState::Failed, "failed")] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), format!(r#""{word}""#));
+        }
+        // A service from before there was a web version says nothing of it.
+        let old = serde_json::to_value(ServiceStatus {
+            service_version: "0.1.0".into(),
+            platform: "windows".into(),
+            uptime_secs: 1,
+            hotspot: HotspotStatus::default(),
+            access_network: AccessNetworkStatus::default(),
+            clients_online: 0,
+            dns_running: false,
+            capabilities: Capabilities::default(),
+            egress_health: Vec::new(),
+            tether: TetherStatus::default(),
+            xray: XrayStatus::default(),
+            routing: RoutingStatus::default(),
+            local_access: LocalAccessStatus::default(),
+            web_access: open,
+            proxy: ProxyStatus::default(),
+            settings: SettingsHome::Service,
+        });
+        let mut old = old.unwrap();
+        assert_eq!(old["settings"], "service");
+        old.as_object_mut().unwrap().remove("web_access");
+        // Nor of who keeps the settings: the app that started it does.
+        old.as_object_mut().unwrap().remove("settings");
+        let back: ServiceStatus = serde_json::from_value(old).unwrap();
+        assert_eq!(back.web_access, WebAccessStatus::default());
+        assert_eq!(back.settings, SettingsHome::App);
+        assert_eq!(serde_json::to_string(&SettingsHome::ServiceEmpty).unwrap(), r#""service_empty""#);
+    }
+
+    #[test]
+    fn the_proxy_servers_standing_keeps_its_json_shape() {
+        // As types.ts reads it.
+        assert_eq!(
+            serde_json::to_string(&ProxyStatus::default()).unwrap(),
+            r#"{"state":"off","port":null,"error":null,"addresses":[],"devices":0}"#
+        );
+        let running = ProxyStatus {
+            state: ProxyState::Running,
+            port: Some(7374),
+            error: None,
+            addresses: vec![ProxyAddress {
+                address: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
+                adapter: "Wi-Fi".into(),
+                kind: InterfaceKind::Wifi,
+                main: true,
+            }],
+            devices: 2,
+        };
+        assert_eq!(
+            serde_json::to_string(&running).unwrap(),
+            r#"{"state":"running","port":7374,"error":null,"addresses":[{"address":"192.168.1.5","adapter":"Wi-Fi","kind":"wifi","main":true}],"devices":2}"#
+        );
+        for (state, word) in [(ProxyState::Starting, "starting"), (ProxyState::Failed, "failed")] {
+            assert_eq!(serde_json::to_string(&state).unwrap(), format!(r#""{word}""#));
+        }
+        // A service from before there was a proxy server says nothing of it.
+        let back: ProxyStatus = serde_json::from_str(r#"{"state":"off"}"#).unwrap();
+        assert_eq!(back, ProxyStatus::default());
     }
 
     #[test]

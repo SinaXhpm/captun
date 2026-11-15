@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Builds an installable Captun for one target: the service, the pinned
-// Xray-core, and the GUI bundled together, so the installed service finds
-// Xray next to itself.
+// Xray-core, the web version and the GUI bundled together, so the installed
+// service finds Xray next to itself and the app finds the web version
+// ("Manage from other devices") next to itself.
 //
 // Usage: node scripts/release.mjs [--target <rust-target-triple>]
 //
@@ -38,10 +39,12 @@ const exe = target.includes("windows") ? ".exe" : "";
 
 run("node", [join("scripts", "fetch-xray.mjs"), "--target", target]);
 run("node", [join("scripts", "fetch-windivert.mjs"), "--target", target]);
-run("cargo", ["build", "--release", "-p", "captun-daemon", "--target", target]);
+run("cargo", ["build", "--release", "-p", "captun-daemon", "-p", "captun-web", "--target", target]);
 const binaries = join(desktop, "src-tauri", "binaries");
 mkdirSync(binaries, { recursive: true });
-copyFileSync(join(root, "target", target, "release", `captun-daemon${exe}`), join(binaries, `captun-daemon-${target}${exe}`));
+for (const program of ["captun-daemon", "captun-web"]) {
+  copyFileSync(join(root, "target", target, "release", `${program}${exe}`), join(binaries, `${program}-${target}${exe}`));
+}
 
 const configs = ["--config", join("src-tauri", "tauri.release.conf.json")];
 if (target === "x86_64-pc-windows-msvc") {

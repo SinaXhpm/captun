@@ -6,8 +6,8 @@ use captun_core::{
     config::{ClientProfile, ConfigError, Protocol},
 };
 use captun_ipc::{
-    AdbDeviceInfo, ClientView, EgressTestResult, InterfaceInfo, ListsProgress, Request, Response, ReverseTetherMethod,
-    RuleHits, RuleTestResult, ServiceStatus, TetherOutcome,
+    AdbDeviceInfo, CaptureBatch, ClientView, EgressTestResult, InterfaceInfo, ListsProgress, PcapFile, Request, Response,
+    ReverseTetherMethod, RuleHits, RuleTestResult, ServiceStatus, TetherOutcome,
 };
 use captun_platform::HotspotSupport;
 use tauri::{AppHandle, State};
@@ -125,15 +125,30 @@ pub(crate) async fn get_config(state: State<'_, AppState>) -> CommandResult<Conf
 /// Applies the settings through the service while connected, then saves
 /// them; otherwise only saves them, and the service gets them when it starts.
 #[tauri::command]
-pub(crate) async fn set_config(app: AppHandle, state: State<'_, AppState>, config: Config) -> CommandResult<()> {
-    match state.call(Request::SetConfig(Box::new(config.clone()))).await {
+pub(crate) async fn set_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    web: State<'_, crate::web::WebVersion>,
+    config: Config,
+) -> CommandResult<()> {
+    let saved = match state.call(Request::SetConfig(Box::new(config.clone()))).await {
         Ok(Response::Ok) => state.save_accepted(&app, &config).await.map_err(|e| {
             CommandError::new(ErrorKind::Internal, format!("The change is in effect, but it could not be saved: {e}"))
         }),
         Ok(other) => Err(CommandError::unexpected(&other)),
+        // A service that starts with the computer keeps the settings: with
+        // it stopped there is nowhere to put a change. Saved here instead,
+        // it would be lost the moment the service is back with its own.
+        Err(e) if e.code == ErrorKind::NotConnected && crate::boot::installed().await => Err(CommandError::new(
+            ErrorKind::NotConnected,
+            "Captun's service keeps the settings while it starts with this computer, and it is not running. Start it on Home, then change this.",
+        )),
         Err(e) if e.code == ErrorKind::NotConnected => state.save_offline(&app, &config).await.map_err(save_error),
         Err(e) => Err(e),
-    }
+    };
+    // The web version follows its settings at once, not at its next look.
+    web.look_now();
+    saved
 }
 
 /// Whether this computer can host a Wi-Fi hotspot. Asked locally (it needs no
@@ -321,4 +336,32 @@ pub(crate) async fn reset_quota(state: State<'_, AppState>, mac: MacAddr) -> Com
 #[tauri::command]
 pub(crate) async fn add_quota(state: State<'_, AppState>, mac: MacAddr, mb: u64) -> CommandResult<()> {
     expect_ok(&state, Request::AddQuota { mac, mb }).await
+}
+
+/// The recorded devices' connections the service still has, oldest first;
+/// none while it is not running.
+#[tauri::command]
+pub(crate) async fn get_capture(state: State<'_, AppState>) -> CommandResult<CaptureBatch> {
+    match state.call(Request::GetCapture).await {
+        Ok(Response::Capture(batch)) => Ok(batch),
+        Ok(other) => Err(CommandError::unexpected(&other)),
+        Err(e) if e.code == ErrorKind::NotConnected => Ok(CaptureBatch::default()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Forgets every recorded connection the service has.
+#[tauri::command]
+pub(crate) async fn clear_capture(state: State<'_, AppState>) -> CommandResult<()> {
+    expect_ok(&state, Request::ClearCapture).await
+}
+
+/// A file for Wireshark of these recorded connections' openings (all the
+/// service has when none are named).
+#[tauri::command]
+pub(crate) async fn capture_pcap(state: State<'_, AppState>, ids: Vec<u64>) -> CommandResult<PcapFile> {
+    match state.call(Request::CapturePcap { ids }).await? {
+        Response::Pcap(file) => Ok(file),
+        other => Err(CommandError::unexpected(&other)),
+    }
 }

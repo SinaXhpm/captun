@@ -43,7 +43,7 @@ your phone's included.
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/device-settings.png" alt="A device's settings: its name, group, outbound, DNS server and internet hours, its speed limit and its data allowance">
+      <img src="docs/screenshots/device-settings.png" alt="A device's settings: its name, group, outbound, DNS server and internet hours, whether its connections are recorded, its speed limit and its data allowance">
       <p align="center"><b>A device's settings</b>: outbound, internet hours, limits</p>
     </td>
     <td width="50%" valign="top">
@@ -61,6 +61,36 @@ your phone's included.
       <p align="center"><b>The web version</b>: the same app in any browser</p>
     </td>
   </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/capture.png" alt="Capture: a recorded device's connections as they happen, each with its time, device, website, result (closed, open, blocked, failed) and how much it downloaded">
+      <p align="center"><b>Capture</b>: a device's connections, live</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/capture-details.png" alt="One connection's details: the website and how it was learned, the result, the rule that decided, the outbound, the time to connect, what it carried, and the device">
+      <p align="center"><b>A connection's details</b>, saved for Wireshark if you like</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/other-devices.png" alt="Settings, Manage from other devices: a switch to open Captun in a browser on other devices, a password and a port, a second switch for devices on Captun's own network, and the addresses to open once it is running">
+      <p align="center"><b>Manage from other devices</b>: one switch and a password</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/other-devices-qr.png" alt="One of those addresses as a QR code for a phone's camera, with the address beside it">
+      <p align="center"><b>On your phone</b>: scan the code, sign in</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/proxy.png" alt="The Proxy page: a switch to let devices and apps use Captun as their proxy, who can use it, the port, the kinds of proxy (SOCKS5 and HTTP) and an optional name and password">
+      <p align="center"><b>Proxy server</b>: one switch, without joining the hotspot</p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/proxy-running.png" alt="The Proxy page while it runs: this computer's addresses and the port to enter on a device, the kind of proxy, the sign-in, and the device that is using it">
+      <p align="center"><b>On the device</b>: enter this address and port</p>
+    </td>
+  </tr>
 </table>
 
 <sub>The screenshots show made-up devices and addresses.</sub>
@@ -73,6 +103,9 @@ your phone's included.
 - **Give a phone internet over USB.** No mobile data, no Wi-Fi? Plug the
   Android phone into your computer and it goes online through it (reverse
   tethering).
+- **Use it without joining the hotspot.** Turn on the proxy server and enter
+  this computer's address as the proxy on a phone, a laptop or in a single
+  app: it goes online through Captun, under the same rules and outbounds.
 - **Run a hotspot with your own rules.** Block ads and trackers for every
   device, keep some websites off-limits, or send only certain websites
   through a proxy.
@@ -92,6 +125,15 @@ your phone's included.
 - **USB to phone (reverse tethering)** for Android: no root, no app on the
   phone; Captun has adb built in. Captun only *gives* internet and never uses
   the phone's.
+- **Proxy server:** a device on your network, or a single app, goes online
+  through Captun by naming this computer as its HTTP or SOCKS5 proxy (one
+  port for both), without joining the hotspot. It is a device like any
+  other: it shows up in the device list and gets its own rules, outbound,
+  limits and allowance, and the names it asks for go through Captun's DNS
+  and blocklist. Off until you turn it on (**Proxy**), with a name and
+  password if you like; it answers only devices on your own networks, or
+  only this computer if you choose that. It carries websites and apps
+  (TCP), not calls and games that need UDP.
 - **Device list:** every connected device, with its maker and kind (phone,
   laptop, TV…), its traffic, approval, blocking and a device limit. Pause a
   device's internet for 15 minutes, an hour or until morning, or give it
@@ -117,13 +159,28 @@ your phone's included.
   file for a spreadsheet (for example a monthly report per device).
 - **What devices can reach:** keep them away from this computer, from each
   other or from your home network.
+- **Capture:** record a device, and every website and app connection it
+  opens shows up live, as it happens: where it went, whether it was let
+  through and why, which way it went out and how much it carried. Filter,
+  open a connection's details, and save what you see as a spreadsheet, as
+  JSON or as a file for [Wireshark](https://www.wireshark.org/). Kept in
+  memory only; cookies, sign-ins and what forms send are never kept.
 - **A desktop app** that starts and talks to the Captun service for you, and
   tells you (as desktop notifications) when a new device joins or waits to be
   allowed, when a device has used 80% or all of its allowance, and what was
   used last week.
+- **Starts with the computer**, if you like (Settings → General → **Start
+  with the computer**): Captun's service then runs as a service of the
+  system (a Windows service, or a systemd unit on Linux), keeps its settings
+  itself and turns sharing on when the computer starts, with nobody signed
+  in and the app closed. Only your account and administrators can manage it.
 - **A web version:** the same pages in any browser, for a computer without a
   screen or to manage Captun from your phone. It signs you in with an admin
-  password, uses HTTPS, and runs without the service's rights.
+  password, uses HTTPS, and runs without the service's rights. In the desktop
+  app it is one switch, off until you turn it on (Settings → General →
+  **Manage from other devices**): choose a password, then open the address
+  the app shows, or scan its QR code. It answers only devices on your own
+  networks, and devices on Captun's own hotspot only if you let them.
 
 Planned: HTTPS inspection that works **only with the explicit consent of the
 device's user**, given on the device itself (it is not active in this

@@ -1,25 +1,29 @@
-import { useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { type AlertPrefs, loadAlertPrefs, saveAlertPrefs } from "../alerts";
-import { Cable, CircleAlert, CircleCheck, Info, Pencil, Plus, ShieldAlert, Trash2 } from "lucide-react";
+import { Cable, CircleAlert, CircleCheck, Eye, EyeOff, Info, Pencil, Plus, QrCode as QrIcon, ShieldAlert, Trash2 } from "lucide-react";
 import { adapterDetails, egressLabel, egressName, groupReferences, sameAdapter, sortAdapters, usableEgresses } from "../configUtils";
-import { api, errorMessage, isWeb, web } from "../api";
+import { api, errorMessage, isWeb, onWebAccess, web } from "../api";
 import { AddressChip } from "../components/AddressChip";
 import { QuotaRows, SpeedRows, describeAmount, describeQuota, formToQuota, formToSpeed, quotaToForm, speedToForm } from "../components/Limits";
 import { Row, Rows, Section } from "../components/Rows";
 import { Card, Empty, Field, Pill, SubTabs, Toggle } from "../components/Form";
 import { ConfirmDialog, Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
+import { QrCode } from "../components/WifiQr";
 import { formatDuration, formatKbps } from "../format";
 import { useServiceCore, useServiceStatus } from "../service";
 import { ADMIN_PROMPT, PLATFORM, restartServiceAndWait, useAdapters } from "../system";
 import type {
   AccessNetworkConfig,
+  BootService,
   Config,
   GroupConfig,
   NetworkConfig,
   PortalConfig,
   ServiceStatus,
   TlsInspectionConfig,
+  WebAccess,
+  WebConfig,
   Weekday,
 } from "../types";
 import { lines, opt, optList, optNumber } from "../validation";
@@ -63,7 +67,14 @@ export function Settings() {
         <AllowanceSection key={JSON.stringify([config.network.device_quota ?? null, config.network.week_starts ?? "mon"])} config={config} />
       )}
       {section === "general" && <NotificationsSection />}
+      {section === "general" &&
+        (isWeb ? (
+          <WebDevicesSection key={JSON.stringify(webSettings(config))} config={config} />
+        ) : (
+          <OtherDevicesSection key={JSON.stringify(webSettings(config))} config={config} />
+        ))}
       {section === "general" && isWeb && <WebPasswordSection />}
+      {section === "general" && !isWeb && <BootServiceSection config={config} />}
       {section === "access" && <LocalAccessSection key={JSON.stringify(config.network)} config={config} />}
       {section === "cable" && <AccessNetworkSection key={JSON.stringify(config.access_network)} config={config} />}
       {section === "groups" && <GroupsSection config={config} />}
@@ -110,10 +121,17 @@ function SettingsFile() {
   return (
     <>
       <dt>Settings</dt>
-      <dd>
-        <span className="facts-path">{connection.settings_path}</span>
-        <span className="field-hint">Encrypted: only your account on this computer can open it.</span>
-      </dd>
+      {connection.settings_kept_by_service ? (
+        <dd>
+          Kept by the Captun service
+          <span className="field-hint">It starts with this computer and keeps them itself; only administrators can open its file. This app keeps a copy.</span>
+        </dd>
+      ) : (
+        <dd>
+          <span className="facts-path">{connection.settings_path}</span>
+          <span className="field-hint">Encrypted: only your account on this computer can open it.</span>
+        </dd>
+      )}
     </>
   );
 }
@@ -277,6 +295,366 @@ function NotificationsSection() {
         />
         <Toggle label="Last week's use, once a week" checked={prefs.weekly} onChange={(weekly) => set({ weekly })} />
       </div>
+    </Card>
+  );
+}
+
+/**
+ * "Start with the computer", in the native app: Captun's service set up as
+ * a service of the system, so sharing comes up when the computer does, with
+ * nobody signed in and this app closed. The system asks for an
+ * administrator each time this is turned on or off.
+ */
+function BootServiceSection({ config }: { config: Config }) {
+  const toast = useToast();
+  const { refreshStatus } = useServiceCore();
+  const [boot, setBoot] = useState<BootService | null>(null);
+  const [busy, setBusy] = useState(false);
+  const look = useCallback(() => {
+    api
+      .bootService()
+      .then(setBoot)
+      .catch(() => setBoot(null));
+  }, []);
+  useEffect(() => {
+    look();
+    // An administrator can remove it behind this app's back.
+    const timer = window.setInterval(look, 5000);
+    return () => window.clearInterval(timer);
+  }, [look]);
+
+  if (!boot) return null;
+  if (!boot.supported) {
+    return (
+      <Card title="Start with the computer">
+        <p className="muted card-intro">{boot.reason ?? "This system cannot start Captun with the computer yet."}</p>
+      </Card>
+    );
+  }
+
+  const change = async (on: boolean) => {
+    setBusy(true);
+    try {
+      setBoot(await api.setBootService(on));
+      if (on) toast.success("Captun now starts with this computer", "It takes this app's settings as its own in a moment.");
+      else toast.success("Captun no longer starts with this computer", "Its settings are back in this app. Press Start on Home to share again.");
+    } catch (e) {
+      toast.error(on ? "Could not set Captun to start with this computer" : "Could not turn that off", errorMessage(e));
+      look();
+    } finally {
+      setBusy(false);
+      await refreshStatus();
+    }
+  };
+
+  // What the service turns on by itself when it starts.
+  const comesUp = [
+    config.hotspot.autostart ? "the Wi-Fi hotspot" : null,
+    config.access_network.enabled && config.access_network.autostart ? "cable sharing" : null,
+  ].filter((name): name is string => name !== null);
+
+  return (
+    <Card title="Start with the computer">
+      <div className="toggle-list">
+        <Toggle
+          label="Start Captun's service when this computer starts"
+          checked={boot.installed}
+          disabled={busy}
+          onChange={(on) => void change(on)}
+          description={
+            busy
+              ? `Working… ${ADMIN_PROMPT.during}.`
+              : `Sharing then needs neither this app nor anyone signed in. The service keeps the settings itself, and only your account and administrators can manage it. ${ADMIN_PROMPT.before} Sharing stops while this changes.`
+          }
+        />
+      </div>
+      {boot.installed && !busy && (
+        <>
+          <p className={boot.running ? "reach-state reach-state-ok" : "reach-state reach-state-warn"} role={boot.running ? undefined : "alert"}>
+            {boot.running ? <CircleCheck size={13} aria-hidden="true" /> : <CircleAlert size={13} aria-hidden="true" />}
+            {boot.running ? " On. The service is running." : " On, but the service is not running now. Press Start on Home."}
+          </p>
+          <p className="reach-state">
+            {comesUp.length > 0
+              ? `When it starts, it turns on ${comesUp.join(" and ")}.`
+              : "When it starts, it turns nothing on by itself yet: tick “Turn on whenever Captun starts” in the Wi-Fi settings, or “Start it with the service” under Cable sharing."}
+          </p>
+        </>
+      )}
+    </Card>
+  );
+}
+
+const WEB_DEFAULTS: WebConfig = { enabled: false, port: 7373, devices: false };
+
+/** What the settings say about the web version (those of an older service say nothing). */
+function webSettings(config: Config): WebConfig {
+  return config.web ?? WEB_DEFAULTS;
+}
+
+/** How the web version beside the native app stands, read again whenever the app says it changed. */
+function useWebAccess(): [WebAccess | null, () => void] {
+  const [access, setAccess] = useState<WebAccess | null>(null);
+  const refresh = useCallback(() => {
+    api
+      .webAccess()
+      .then(setAccess)
+      .catch(() => setAccess(null));
+  }, []);
+  useEffect(() => {
+    refresh();
+    let stop: (() => void) | undefined;
+    let gone = false;
+    void onWebAccess(refresh).then((unlisten) => {
+      if (gone) unlisten();
+      else stop = unlisten;
+    });
+    // This computer's addresses come and go with its networks.
+    const timer = window.setInterval(refresh, 5000);
+    return () => {
+      gone = true;
+      stop?.();
+      window.clearInterval(timer);
+    };
+  }, [refresh]);
+  return [access, refresh];
+}
+
+/**
+ * "Manage from other devices", in the native app: Captun's pages in a
+ * browser on a phone or another computer on this computer's networks. The
+ * app runs the web version itself while this is on; nobody signs in before
+ * a password is set here.
+ */
+function OtherDevicesSection({ config }: { config: Config }) {
+  const { saveConfig } = useServiceCore();
+  const status = useServiceStatus();
+  const toast = useToast();
+  const saved = webSettings(config);
+  const [enabled, setEnabled] = useState(saved.enabled);
+  const [devices, setDevices] = useState(saved.devices);
+  const [port, setPort] = useState(String(saved.port));
+  const [password, setPassword] = useState("");
+  const [reveal, setReveal] = useState(false);
+  const [access, refresh] = useWebAccess();
+  const [qr, setQr] = useState<string | null>(null);
+
+  const typedPort = /^\d{1,5}$/.test(port.trim()) ? Number(port.trim()) : NaN;
+  const portError = enabled && !(typedPort >= 1024 && typedPort <= 65535) ? "A port from 1024 to 65535." : null;
+  const short = password !== "" && [...password].length < 8;
+  // Nobody could sign in: a first password comes with turning it on.
+  const needsPassword = enabled && access?.password_set === false && password === "";
+  const next: WebConfig = { enabled, port: portError || !enabled ? saved.port : typedPort, devices: enabled && devices };
+  // The port and who else gets in only count while it is on; turning it off closes both.
+  const changed = enabled !== saved.enabled || (enabled && (next.port !== saved.port || devices !== saved.devices));
+  const dirty = changed || (enabled && password !== "");
+
+  const save = async () => {
+    if (enabled && password !== "") {
+      try {
+        await api.setWebPassword(password);
+        setPassword("");
+        if (!changed) toast.success("Password set", "Everyone signed in from another device has to sign in again.");
+      } catch (e) {
+        toast.error("Could not set the password", errorMessage(e));
+        return;
+      }
+    }
+    if (changed) await saveConfig((c) => (c.web = next), next.enabled ? "Saved" : "Settings saved");
+    refresh();
+  };
+
+  if (access && !access.available) {
+    return (
+      <Card title="Manage from other devices">
+        <p className="muted card-intro">This copy of Captun came without its web version, so it cannot be opened from other devices.</p>
+      </Card>
+    );
+  }
+
+  return (
+    <Card title="Manage from other devices" actions={<SaveButton dirty={dirty} disabled={!!portError || short || needsPassword} onSave={save} />}>
+      <div className="toggle-list">
+        <Toggle
+          label="Open Captun in a browser on other devices"
+          checked={enabled}
+          onChange={setEnabled}
+          description="On your phone or another computer on your network, signed in with a password. It works while this app is open. Anyone on the same network can reach its sign-in page, so turn it off on a network you do not trust."
+        />
+      </div>
+      {enabled && (
+        <>
+          <Rows className="web-access-rows">
+            <Row
+              label="Password"
+              error={short ? "Use at least 8 characters." : null}
+              hint={
+                access?.password_set
+                  ? "Leave it empty to keep the one you set."
+                  : "At least 8 characters. You sign in with it on the other device."
+              }
+            >
+              <span className="input-with-button input-l">
+                <input
+                  type={reveal ? "text" : "password"}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="new-password"
+                  spellCheck={false}
+                  aria-label="Password for signing in from other devices"
+                />
+                <button type="button" className="icon-button" aria-label={reveal ? "Hide password" : "Show password"} onClick={() => setReveal((r) => !r)}>
+                  {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </span>
+            </Row>
+            <Row label="Port" error={portError} hint="Change it only if another program uses this one.">
+              <input className="input-s" inputMode="numeric" value={port} onChange={(e) => setPort(e.target.value)} aria-label="Port" />
+            </Row>
+          </Rows>
+          <div className="toggle-list">
+            <Toggle
+              label="Also from devices on Captun's own network"
+              checked={devices}
+              onChange={setDevices}
+              description="Phones on your hotspot or cable sharing can open it too. They stay kept off the rest of this computer."
+            />
+          </div>
+        </>
+      )}
+      {dirty ? (
+        <p className="reach-state">{needsPassword ? "Choose a password, then save." : "Save to apply your changes."}</p>
+      ) : (
+        saved.enabled && <WebAccessState access={access} saved={saved} config={config} status={status} onQr={setQr} />
+      )}
+      {qr && <OpenByQrDialog url={qr} onClose={() => setQr(null)} />}
+    </Card>
+  );
+}
+
+/** Where other devices open the web version, or why they cannot yet. */
+function WebAccessState({
+  access,
+  saved,
+  config,
+  status,
+  onQr,
+}: {
+  access: WebAccess | null;
+  saved: WebConfig;
+  config: Config;
+  status: ServiceStatus | null;
+  onQr: (url: string) => void;
+}) {
+  if (!access || access.state === "off") return null;
+  if (access.state === "waiting") {
+    return (
+      <p className="reach-state">
+        <Info size={13} aria-hidden="true" /> Not running yet. {access.message}
+      </p>
+    );
+  }
+  if (access.state === "failed") {
+    return (
+      <p className="reach-state reach-state-warn" role="alert">
+        <CircleAlert size={13} aria-hidden="true" /> Not running: {access.message ?? "unknown error"} Captun tries again shortly.
+      </p>
+    );
+  }
+  // The networks Captun shares: their devices get in only when let through.
+  const shared = [
+    status?.hotspot.state === "running" ? status.hotspot.gateway : null,
+    status?.access_network.running ? status.access_network.gateway : null,
+  ];
+  const devicesGetIn = saved.devices || !config.network.block_host;
+  const places = access.addresses.flatMap((a) => {
+    if (shared.includes(a.address)) return devicesGetIn ? [{ ...a, where: "Captun's own network" }] : [];
+    // Other devices never see a virtual machine's adapter or a VPN's.
+    if (a.kind === "virtual" || a.kind === "vpn" || a.kind === "loopback") return [];
+    return [{ ...a, where: a.adapter }];
+  });
+  return (
+    <div className="web-access">
+      <p className={access.message ? "reach-state reach-state-warn" : "reach-state reach-state-ok"}>
+        {access.message ? <CircleAlert size={13} aria-hidden="true" /> : <CircleCheck size={13} aria-hidden="true" />}
+        {access.message ? ` Running, but: ${access.message}` : " Running. On the other device, open:"}
+      </p>
+      {places.length === 0 ? (
+        <p className="reach-state">This computer is on no network other devices could reach it through right now.</p>
+      ) : (
+        <ul className="web-access-places">
+          {places.map((place) => {
+            const url = `https://${place.address}:${access.port}`;
+            return (
+              <li key={place.address}>
+                <AddressChip address={url} />
+                <button type="button" className="icon-button" aria-label={`Show ${url} as a QR code`} title="Show as a QR code" onClick={() => onQr(url)}>
+                  <QrIcon size={14} />
+                </button>
+                <span className="web-access-where">{place.where}</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <p className="reach-state">
+        The first time, the browser says it does not know this computer's certificate. That is expected: choose to go on.
+      </p>
+      {access.fingerprint && (
+        <details className="advanced">
+          <summary>Check that it is this computer</summary>
+          <p className="muted web-access-print">
+            Before going on, the browser can show the certificate. Its SHA-256 fingerprint is:
+            <span className="mono">{access.fingerprint}</span>
+          </p>
+        </details>
+      )}
+    </div>
+  );
+}
+
+/** An address of the web version as a QR code a phone's camera opens. */
+function OpenByQrDialog({ url, onClose }: { url: string; onClose: () => void }) {
+  return (
+    <Modal title="Open Captun on a phone" onClose={onClose}>
+      <div className="qr-join">
+        <QrCode text={url} size={208} label={`QR code for ${url}`} />
+        <div className="qr-join-text">
+          <p>Point the phone's camera at the code. The phone has to be on the same network as this computer.</p>
+          <dl className="facts facts-compact">
+            <dt>Address</dt>
+            <dd className="mono">{url}</dd>
+          </dl>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * In a browser: whether devices on the networks Captun shares may open this
+ * page too. The port is this page's own, so the two never disagree.
+ */
+function WebDevicesSection({ config }: { config: Config }) {
+  const { saveConfig } = useServiceCore();
+  const saved = webSettings(config);
+  const [devices, setDevices] = useState(saved.devices);
+  const own = Number(window.location.port);
+  const port = own >= 1024 ? own : saved.port;
+  const save = () => saveConfig((c) => (c.web = { ...webSettings(c), devices, port: devices ? port : webSettings(c).port }));
+  return (
+    <Card title="Captun in a browser" actions={<SaveButton dirty={devices !== saved.devices} onSave={save} />}>
+      <div className="toggle-list">
+        <Toggle
+          label="Devices on Captun's own network can open it"
+          checked={devices}
+          onChange={setDevices}
+          description={`Phones on the hotspot or cable sharing reach this page at this computer's address there, port ${port}. They stay kept off the rest of this computer.`}
+        />
+      </div>
+      {config.network.block_host === false && (
+        <p className="reach-state">They can open it either way: “This computer” is on under Local access.</p>
+      )}
     </Card>
   );
 }

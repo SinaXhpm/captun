@@ -2,6 +2,7 @@
 //! and discovering network interfaces for interface-pinned egresses.
 
 pub mod access;
+pub mod boot_service;
 pub mod capture;
 #[cfg(windows)]
 pub mod divert;
@@ -24,6 +25,7 @@ mod refresh;
 pub mod tether_net;
 mod tools;
 pub mod trust;
+pub mod listen_firewall;
 mod wifi;
 #[cfg(windows)]
 mod windows;

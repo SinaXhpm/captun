@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 
 use captun_adb::{AdbDevice, AdbError, DeviceState, ReverseMethod};
 use captun_core::{EgressId, MacAddr};
-use captun_engine::{Dispatcher, FlowAction, FlowRequest};
+use captun_engine::{Dispatcher, FlowAction, FlowRecord, FlowRequest, Opening};
 use captun_ipc::{AdbDeviceInfo, ErrorCode, IpcError, ReverseTetherMethod};
 
 use crate::{engine_glue, hub::Hub};
@@ -46,6 +46,21 @@ impl Dispatcher for ReverseDispatcher {
         // Gone with the hub: the inbound is stopping anyway.
         let Some(hub) = self.hub.upgrade() else { return true };
         !engine_glue::refused_locally(&hub, request) && engine_glue::still_forwarded(&hub, self.phone, request, outbound)
+    }
+
+    fn records(&self, _client_ip: std::net::IpAddr) -> bool {
+        self.hub.upgrade().is_some_and(|hub| engine_glue::records(&hub, || Some(self.phone)))
+    }
+
+    fn record(
+        &self,
+        request: &FlowRequest<'_>,
+        opening: Opening<'_>,
+        action: &FlowAction,
+        _device: Option<MacAddr>,
+    ) -> Option<Box<dyn FlowRecord>> {
+        // A refused flow names no device here; it is the phone's all the same.
+        engine_glue::record_flow(&self.hub.upgrade()?, request, opening, action, Some(self.phone))
     }
 }
 

@@ -62,6 +62,8 @@ pub(crate) struct State {
     pub(crate) assets: PathBuf,
     /// Names besides addresses and "localhost" this server answers to.
     pub(crate) hostnames: Vec<String>,
+    /// Only devices on this computer's own networks are answered.
+    pub(crate) local_only: bool,
 }
 
 type Body = BoxBody<Bytes, Infallible>;
@@ -78,6 +80,11 @@ pub(crate) async fn serve(listener: TcpListener, tls: Option<TlsAcceptor>, state
                 continue;
             }
         };
+        // Before anything is read from it, the handshake included.
+        if state.local_only && !on_own_networks(peer.ip()) {
+            debug!(%peer, "turned away: not on this computer's networks");
+            continue;
+        }
         let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
         let (state, tls) = (state.clone(), tls.clone());
         tokio::spawn(async move {
@@ -101,6 +108,13 @@ pub(crate) async fn serve(listener: TcpListener, tls: Option<TlsAcceptor>, state
             }
         });
     }
+}
+
+/// Whether `peer` is an address only this computer's own networks reach:
+/// this computer itself, private and link-local ranges, carrier NAT space.
+/// One from the internet is not, whatever router or firewall let it through.
+fn on_own_networks(peer: IpAddr) -> bool {
+    captun_platform::reach::is_private(peer)
 }
 
 async fn handle(req: Request<Incoming>, peer: IpAddr, secure: bool, state: &State) -> Response<Body> {
@@ -468,6 +482,18 @@ mod tests {
         }
         for bad in ["evil.example:7373", "evil.example", "localhost.evil.example", "", "captun.lan.evil.example"] {
             assert!(!allowed(bad), "{bad}");
+        }
+    }
+
+    /// Started by the native app, the web version answers this computer's
+    /// own networks only, whatever a router forwards to it.
+    #[test]
+    fn addresses_from_the_internet_are_not_on_this_computers_networks() {
+        for near in ["127.0.0.1", "192.168.1.23", "10.73.0.14", "172.20.5.5", "100.64.0.9", "169.254.3.3", "::1", "fe80::1c2b", "fd12::5", "::ffff:192.168.137.20"] {
+            assert!(on_own_networks(near.parse().unwrap()), "{near}");
+        }
+        for far in ["8.8.8.8", "203.0.113.9", "172.32.0.1", "2001:db8::1", "::ffff:1.1.1.1"] {
+            assert!(!on_own_networks(far.parse().unwrap()), "{far}");
         }
     }
 

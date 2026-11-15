@@ -332,3 +332,96 @@ fn a_pause_is_kept_with_the_device() {
     let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
     assert_eq!(back.client(&mac).unwrap().paused_until_ms, Some(1_800_000_000_000));
 }
+
+#[test]
+fn the_proxy_server_is_off_until_asked_for_and_its_settings_are_checked() {
+    let mut c = Config::default();
+    assert_eq!(
+        c.proxy,
+        ProxyConfig { enabled: false, port: DEFAULT_PROXY_PORT, other_devices: true, socks5: true, http: true, username: None, password: None }
+    );
+    assert_eq!(c.proxy.login(), None);
+    // Settings saved before there was a proxy server read as off.
+    assert_eq!(Config::from_toml("[portal]\nenabled = false\n").unwrap().proxy, ProxyConfig::default());
+    // And a few words are enough to turn it on.
+    let short = Config::from_toml("[proxy]\nenabled = true\n").unwrap().proxy;
+    assert_eq!(short, ProxyConfig { enabled: true, ..ProxyConfig::default() });
+
+    c.proxy = ProxyConfig {
+        enabled: true,
+        port: 1080,
+        other_devices: false,
+        socks5: true,
+        http: false,
+        username: Some("sara".into()),
+        password: Some(Secret::new("open sesame")),
+    };
+    let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(back.proxy, c.proxy);
+    assert_eq!(back.proxy.login(), Some(("sara", "open sesame")));
+    // The password never shows where settings are printed.
+    assert!(!format!("{:?}", c.proxy).contains("sesame"));
+
+    let wrong = |change: &dyn Fn(&mut Config)| {
+        let mut changed = c.clone();
+        change(&mut changed);
+        invalid(&changed)
+    };
+    assert!(wrong(&|c| c.proxy.port = 443).iter().any(|e| e.contains("1024 or higher")));
+    assert!(wrong(&|c| c.proxy.socks5 = false).iter().any(|e| e.contains("as SOCKS5, as HTTP, or as both")));
+    // Half a sign-in, and what neither kind of proxy can carry.
+    assert!(wrong(&|c| c.proxy.password = None).iter().any(|e| e.contains("both a name and a password")));
+    assert!(wrong(&|c| c.proxy.username = None).iter().any(|e| e.contains("both a name and a password")));
+    assert!(wrong(&|c| c.proxy.username = Some("sa:ra".into())).iter().any(|e| e.contains("without a colon")));
+    assert!(wrong(&|c| c.proxy.username = Some(String::new())).iter().any(|e| e.contains("name must be")));
+    assert!(wrong(&|c| c.proxy.password = Some(Secret::new(""))).iter().any(|e| e.contains("password must be")));
+    assert!(wrong(&|c| c.proxy.password = Some(Secret::new("x".repeat(256)))).iter().any(|e| e.contains("password must be")));
+    // A port something else of Captun's answers on.
+    assert!(
+        wrong(&|c| {
+            c.dns.port = 5353;
+            c.proxy.port = 5353;
+        })
+        .iter()
+        .any(|e| e.contains("DNS answers on"))
+    );
+    assert!(
+        wrong(&|c| {
+            c.web.enabled = true;
+            c.proxy.port = c.web.port;
+        })
+        .iter()
+        .any(|e| e.contains("is the web version's"))
+    );
+    // Turned off, only what could never hold is refused.
+    let mut off = c.clone();
+    off.proxy.enabled = false;
+    off.proxy.socks5 = false;
+    off.proxy.port = off.web.port;
+    off.validate().unwrap();
+}
+
+#[test]
+fn the_web_version_is_off_until_asked_for_and_its_port_is_checked() {
+    let mut c = Config::default();
+    assert_eq!(c.web, WebConfig { enabled: false, port: DEFAULT_WEB_PORT, devices: false });
+    assert_eq!(c.web.port_for_devices(), None, "devices stay out until that is asked for too");
+
+    // Settings saved before there was a web version read as off.
+    let old = Config::from_toml("[portal]\nenabled = false\n").unwrap();
+    assert_eq!(old.web, WebConfig::default());
+
+    c.web = WebConfig { enabled: true, port: 8443, devices: true };
+    let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+    assert_eq!(back.web, c.web);
+    assert_eq!(back.web.port_for_devices(), Some(8443));
+
+    c.web.port = 443;
+    assert!(invalid(&c).iter().any(|e| e.contains("1024 or higher")), "a port the web version cannot take");
+    // DNS on a port of its own choosing, the same one.
+    c.web.port = 5353;
+    c.dns.port = 5353;
+    assert!(invalid(&c).iter().any(|e| e.contains("DNS answers on")));
+    c.web = WebConfig { enabled: false, port: 5353, devices: false };
+    c.validate().unwrap();
+}

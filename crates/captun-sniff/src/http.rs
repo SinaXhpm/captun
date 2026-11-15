@@ -37,6 +37,56 @@ pub fn parse_http_request(buf: &[u8]) -> Sniff<HttpRequestHead> {
     }
 }
 
+/// Headers whose values carry passwords or sign-ins: never shown or kept.
+const SECRET_HEADERS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "set-cookie"];
+
+/// What a secret header's value is shown as.
+pub const LEFT_OUT: &str = "(left out)";
+
+/// The headers of the HTTP request head at the start of `buf`, in order,
+/// as text (what is not UTF-8 replaced), with the values of those that
+/// carry passwords or sign-ins left out. `None` when `buf` does not start
+/// with a whole request head.
+pub fn request_headers(buf: &[u8]) -> Option<Vec<(String, String)>> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut request = httparse::Request::new(&mut headers);
+    let Ok(httparse::Status::Complete(_)) = request.parse(buf) else { return None };
+    Some(
+        request
+            .headers
+            .iter()
+            .map(|h| {
+                let value = if is_secret(h.name) { LEFT_OUT.to_owned() } else { String::from_utf8_lossy(h.value).into_owned() };
+                (h.name.to_owned(), value)
+            })
+            .collect(),
+    )
+}
+
+/// The HTTP request head at the start of `buf`, without anything after it
+/// (a body may hold a form's password), and with the value of each header
+/// that carries a password or a sign-in turned into stars, as long as it
+/// was, so the rest stays where it was. `None` when `buf` does not start
+/// with a whole request head.
+pub fn head_without_secrets(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+    let mut request = httparse::Request::new(&mut headers);
+    let Ok(httparse::Status::Complete(len)) = request.parse(buf) else { return None };
+    let mut head = buf.get(..len)?.to_vec();
+    let start = buf.as_ptr() as usize;
+    for header in request.headers.iter().filter(|h| is_secret(h.name)) {
+        // A value is a slice of `buf` itself; were one not, nothing would
+        // be kept rather than the value left as it was.
+        let at = (header.value.as_ptr() as usize).checked_sub(start)?;
+        head.get_mut(at..at + header.value.len())?.fill(b'*');
+    }
+    Some(head)
+}
+
+fn is_secret(name: &str) -> bool {
+    SECRET_HEADERS.iter().any(|secret| name.eq_ignore_ascii_case(secret))
+}
+
 fn host_without_port(value: &str) -> Option<String> {
     let value = value.trim();
     let host = if let Some(rest) = value.strip_prefix('[') {
@@ -67,6 +117,30 @@ mod tests {
         assert_eq!(head.method, "POST");
         assert_eq!(head.path, "/api?x=1");
         assert_eq!(head.host.as_deref(), Some("api.example.com"));
+    }
+
+    #[test]
+    fn headers_are_listed_without_secrets() {
+        let head = b"GET /a HTTP/1.1\r\nHost: example.org\r\nCookie: id=s3cret\r\nAUTHORIZATION: Basic dXNlcjpwYXNz\r\nAccept: */*\r\n\r\nbody";
+        let headers = request_headers(head).unwrap();
+        assert_eq!(
+            headers,
+            [("Host", "example.org"), ("Cookie", LEFT_OUT), ("AUTHORIZATION", LEFT_OUT), ("Accept", "*/*")]
+                .map(|(n, v)| (n.to_owned(), v.to_owned()))
+        );
+        let kept = head_without_secrets(head).unwrap();
+        assert_eq!(kept.len(), head.len() - "body".len(), "the head alone");
+        let text = String::from_utf8(kept).unwrap();
+        assert!(text.contains("Cookie: *********\r\n"), "{text}");
+        assert!(text.contains("AUTHORIZATION: ******************\r\n"), "{text}");
+        assert!(!text.contains("s3cret") && !text.contains("dXNlcjpwYXNz"));
+        assert!(text.ends_with("Accept: */*\r\n\r\n"));
+        // A form's password comes after the head: never kept.
+        let form = head_without_secrets(b"POST /login HTTP/1.1\r\nHost: a\r\n\r\nuser=me&password=hunter2").unwrap();
+        assert!(!String::from_utf8(form).unwrap().contains("hunter2"));
+        // Not a whole head: nothing to list, nothing kept.
+        assert_eq!(request_headers(b"GET / HTTP/1.1\r\nCookie: a"), None);
+        assert_eq!(head_without_secrets(b"GET / HTTP/1.1\r\nCookie: a"), None);
     }
 
     #[test]

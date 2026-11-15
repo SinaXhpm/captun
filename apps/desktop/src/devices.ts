@@ -92,7 +92,7 @@ const BY_NAME: [RegExp, DeviceKind][] = [
   [/printer|laserjet|officejet|deskjet|epson|brother|canon/, "printer"],
   [/ipad|tablet|\btab\b|galaxy ?tab|kindle|lenovo ?tab|mipad|matepad/, "tablet"],
   [/iphone|android|galaxy|pixel|redmi|xiaomi|\bpoco\b|huawei|honor|oneplus|oppo|vivo|realme|nokia|\bmoto|\bsm-[a-z]\d|phone|mobile/, "phone"],
-  [/desktop|laptop|macbook|imac|mac ?mini|mac ?pro|\bpc\b|-pc\b|notebook|thinkpad|surface|windows|ubuntu|linux|elitebook|zenbook|vivobook|ideapad|chromebook|workstation/, "computer"],
+  [/\bcomputer\b|desktop|laptop|macbook|imac|mac ?mini|mac ?pro|\bpc\b|-pc\b|notebook|thinkpad|surface|windows|ubuntu|linux|elitebook|zenbook|vivobook|ideapad|chromebook|workstation/, "computer"],
   [/router|access ?point|\bap-|repeater|extender|\bmesh\b|gateway|modem|\bnas\b|synology/, "network"],
   [/esp32|esp8266|esp-|raspberry|\bpi\b|tasmota|shelly|sonoff|tuya|alexa|echo|nest|homepod|camera|\bcam\b|bulb|plug/, "gadget"],
 ];

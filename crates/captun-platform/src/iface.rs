@@ -54,6 +54,29 @@ impl Interface {
     }
 }
 
+/// This computer's IPv4 addresses that other devices on its own networks
+/// reach it at, each with its adapter: on adapters that are up, and only
+/// addresses of private networks (what Captun opens to other devices is
+/// never open to the internet). The adapter this computer's own internet
+/// comes through first.
+pub fn lan_addresses(adapters: &[Interface]) -> Vec<(Ipv4Addr, &Interface)> {
+    let mut found: Vec<(Ipv4Addr, &Interface)> = adapters
+        .iter()
+        .filter(|adapter| adapter.up && !adapter.loopback)
+        .flat_map(|adapter| {
+            adapter
+                .ipv4
+                .iter()
+                .filter(|address| !address.is_loopback() && !address.is_unspecified() && !address.is_link_local())
+                .filter(|address| crate::reach::is_private(IpAddr::V4(**address)))
+                .map(move |address| (*address, adapter))
+        })
+        .collect();
+    // Stable: the system's order within each half.
+    found.sort_by_key(|(_, adapter)| !adapter.default_route);
+    found
+}
+
 fn is_unicast_link_local(ip: &Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xffc0) == 0xfe80
 }

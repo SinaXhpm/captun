@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use captun_core::{EgressKind, time::now_millis};
+use captun_core::{EgressKind, MacAddr, time::now_millis};
 use captun_dns::{DnsRoute, DnsRouter, Outcome, QueryEvent, QueryObserver};
 use captun_ipc::{DnsQueryBatch, DnsQueryLog, Event};
 use captun_policy::{Admission, Lookup};
@@ -40,38 +40,46 @@ impl DnsRouter for Router {
         // no answer, rather than one fetched the default way (which may not be
         // the one chosen for it); it is known within moments and asks again.
         let mac = hub.device_at(client)?;
-        let policy = hub.policy();
-        // Only a device let in is answered: one waiting for approval would
-        // otherwise get online over DNS alone (a DNS tunnel). It gets REFUSED,
-        // as a blocked device and one held back by the device limit do. The
-        // blocklist and overrides are answered before this is asked, so a
-        // sign-in page could still be given a name through an override.
-        if policy.admission(&mac) != Admission::Allowed {
-            return None;
-        }
-        // Queries leave the way the device's rules send the name (its own
-        // outbound unless a rule says otherwise), so DNS never leaks around a
-        // proxy, a VPN or a chosen network adapter, and a name sent through
-        // one is looked up through it too. Only the plain direct way out may
-        // fall back to this computer's own DNS, which is what it would use
-        // anyway. Through a network adapter that DNS would go this computer's
-        // own way instead, around the adapter: a failure there is SERVFAIL,
-        // as through a proxy.
-        let (egress, blocked, rule) = match policy.decide_lookup(Some(&mac), name, local_now()) {
-            Lookup::Block { rule } => (policy.egress_for(&mac).clone(), true, Some(rule)),
-            Lookup::Through { egress, rule } => (egress, false, rule),
-        };
-        if let Some(rule) = rule {
-            policy.hits().lookup(rule, now_millis());
-        }
-        let upstream = policy.dns_upstream_for(&mac).to_owned();
-        // Its backup while it is down, as for connections.
-        let egress = hub.egress_in_use(&egress);
-        let outbound = hub.outbounds().get(&egress)?.clone();
-        let system_fallback =
-            matches!(hub.config().egress(&egress).map(|e| &e.kind), Some(EgressKind::Direct { interface: None }));
-        Some(DnsRoute { upstream, outbound, client: Some(mac), system_fallback, blocked })
+        route_for(&hub, mac, name)
     }
+}
+
+/// Which DNS server and outbound the lookup of `name` by the device `mac`
+/// goes through, and whether its rules block the name. `None`: the device
+/// is not let in. Also for the lookups a proxy makes for the device, which
+/// are to be answered as its own are.
+pub(crate) fn route_for(hub: &Hub, mac: MacAddr, name: &str) -> Option<DnsRoute> {
+    let policy = hub.policy();
+    // Only a device let in is answered: one waiting for approval would
+    // otherwise get online over DNS alone (a DNS tunnel). It gets REFUSED,
+    // as a blocked device and one held back by the device limit do. The
+    // blocklist and overrides are answered before this is asked, so a
+    // sign-in page could still be given a name through an override.
+    if policy.admission(&mac) != Admission::Allowed {
+        return None;
+    }
+    // Queries leave the way the device's rules send the name (its own
+    // outbound unless a rule says otherwise), so DNS never leaks around a
+    // proxy, a VPN or a chosen network adapter, and a name sent through
+    // one is looked up through it too. Only the plain direct way out may
+    // fall back to this computer's own DNS, which is what it would use
+    // anyway. Through a network adapter that DNS would go this computer's
+    // own way instead, around the adapter: a failure there is SERVFAIL,
+    // as through a proxy.
+    let (egress, blocked, rule) = match policy.decide_lookup(Some(&mac), name, local_now()) {
+        Lookup::Block { rule } => (policy.egress_for(&mac).clone(), true, Some(rule)),
+        Lookup::Through { egress, rule } => (egress, false, rule),
+    };
+    if let Some(rule) = rule {
+        policy.hits().lookup(rule, now_millis());
+    }
+    let upstream = policy.dns_upstream_for(&mac).to_owned();
+    // Its backup while it is down, as for connections.
+    let egress = hub.egress_in_use(&egress);
+    let outbound = hub.outbounds().get(&egress)?.clone();
+    let system_fallback =
+        matches!(hub.config().egress(&egress).map(|e| &e.kind), Some(EgressKind::Direct { interface: None }));
+    Some(DnsRoute { upstream, outbound, client: Some(mac), system_fallback, blocked })
 }
 
 /// Teaches each device the names it looks up, and keeps the lookups for the

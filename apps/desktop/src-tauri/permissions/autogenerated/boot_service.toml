@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-boot-service"
+description = "Enables the boot_service command without any pre-configured scope."
+commands.allow = ["boot_service"]
+
+[[permission]]
+identifier = "deny-boot-service"
+description = "Denies the boot_service command without any pre-configured scope."
+commands.deny = ["boot_service"]

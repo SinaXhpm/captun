@@ -49,6 +49,14 @@ impl EngineHandle {
         !self.task.is_finished()
     }
 
+    /// Stops it and waits until it has, so that what it held (a port it
+    /// listened on) is free again. Dropping the handle stops it too, a
+    /// moment later.
+    pub async fn stopped(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+
     /// Spawns `future` as the engine's task; dropping the handle aborts it.
     /// Shared by the packet engine and the proxy inbound.
     pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) -> Self {

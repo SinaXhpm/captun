@@ -39,8 +39,15 @@
     "allow-get-usage",
     "allow-reset-quota",
     "allow-add-quota",
+    "allow-get-capture",
+    "allow-clear-capture",
+    "allow-capture-pcap",
     "allow-save-export",
     "allow-show-export",
+    "allow-web-access",
+    "allow-set-web-password",
+    "allow-boot-service",
+    "allow-set-boot-service",
     "notification:default"
   ]
 }

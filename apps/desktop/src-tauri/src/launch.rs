@@ -7,7 +7,68 @@ use std::path::Path;
 
 use crate::paths;
 
+/// How long a one-off job of the service program gets (the administrator
+/// prompt included) before the app stops waiting for it.
+const JOB_PATIENCE: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Runs the service program once with an administrator's (or root's)
+/// rights and `args`, for a job it does and exits (setting itself up to
+/// start with the computer, or taking that away), and waits for it. The
+/// system asks the user first. Returns the job's exit code: what it said
+/// stays in its own, unseen console, so the caller looks at what it did.
+pub(crate) fn run_service_job(args: &[&str]) -> Result<i32, String> {
+    let daemon = paths::daemon_path().map_err(|e| format!("Cannot locate the Captun executable: {e}"))?;
+    if !daemon.is_file() {
+        return Err(format!("The Captun service was not found at {}. Reinstall Captun.", daemon.display()));
+    }
+    #[cfg(windows)]
+    {
+        let params = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
+        win::run_elevated_and_wait(&daemon, &params, JOB_PATIENCE)
+            .map(|code| code as i32)
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::PermissionDenied => "Administrator approval was declined.".to_owned(),
+                std::io::ErrorKind::TimedOut => "The Captun service took too long over it.".to_owned(),
+                _ => format!("Could not run the Captun service with administrator rights: {e}"),
+            })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = JOB_PATIENCE;
+        let status = std::process::Command::new("pkexec")
+            .arg(&daemon)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("Could not run pkexec: {e}"))?;
+        match status.code() {
+            // pkexec's own answers: the prompt was dismissed, or not allowed.
+            Some(126 | 127) => Err("Administrator approval was declined.".to_owned()),
+            Some(code) => Ok(code),
+            None => Err("The Captun service was stopped before it finished.".to_owned()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (args, JOB_PATIENCE);
+        Err("Starting with the computer is not there yet on a Mac.".to_owned())
+    }
+}
+
+/// Starts the service: the one set to start with the computer through the
+/// system, which lets the account that turned that on do it without asking
+/// (Windows) or asks for a password itself (Linux); otherwise this app's
+/// own, with an administrator's rights.
 pub(crate) fn start_service(token_path: &Path) -> Result<(), String> {
+    if captun_platform::boot_service::standing().is_ok_and(|standing| standing.installed) {
+        return captun_platform::boot_service::start().map_err(|e| format!("{e}."));
+    }
+    start_own_service(token_path)
+}
+
+fn start_own_service(token_path: &Path) -> Result<(), String> {
     let daemon = paths::daemon_path().map_err(|e| format!("Cannot locate the Captun executable: {e}"))?;
     if !daemon.is_file() {
         return Err(format!(
@@ -67,6 +128,13 @@ pub(crate) fn start_service(token_path: &Path) -> Result<(), String> {
     }
 }
 
+/// The Windows account this app runs as, by SID: the one that may manage a
+/// service it sets up to start with the computer.
+#[cfg(windows)]
+pub(crate) fn current_user_sid() -> Result<String, String> {
+    win::current_user_sid().map_err(|e| format!("Cannot determine the current user: {e}"))
+}
+
 /// Quotes one argument for a POSIX shell: inside single quotes nothing is
 /// special except the quote itself, written as `'\x27'`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -122,11 +190,11 @@ mod win {
 
     use windows_sys::{
         Win32::{
-            Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, LocalFree},
+            Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
             Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
-            System::Threading::{GetCurrentProcess, OpenProcessToken},
+            System::Threading::{GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject},
             UI::{
-                Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
+                Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
                 WindowsAndMessaging::SW_HIDE,
             },
         },
@@ -189,6 +257,49 @@ mod win {
         // SAFETY: allocated by ConvertSidToStringSidW, freed exactly once.
         unsafe { LocalFree(text.cast()) };
         Ok(sid_string)
+    }
+
+    /// As [`run_elevated`], then waits for the program to end and gives its
+    /// exit code. `patience` covers the prompt and the program.
+    pub(super) fn run_elevated_and_wait(exe: &Path, params: &str, patience: std::time::Duration) -> io::Result<u32> {
+        let verb = wide(OsStr::new("runas"));
+        let file = wide(exe.as_os_str());
+        let params = wide(OsStr::new(params));
+        // SAFETY: as in `run_elevated`.
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        // The process's handle is asked for, to wait on.
+        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_HIDE;
+        // SAFETY: every string pointer is NUL-terminated and outlives the call.
+        if unsafe { ShellExecuteExW(&mut info) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "administrator approval was declined"));
+            }
+            return Err(err);
+        }
+        if info.hProcess.is_null() {
+            return Err(io::Error::other("Windows started nothing"));
+        }
+        // Closed once, when this returns.
+        let process = OwnedHandle(info.hProcess);
+        let millis = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX - 1);
+        // SAFETY: `process` is the open handle ShellExecuteExW gave.
+        match unsafe { WaitForSingleObject(process.0, millis) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => return Err(io::Error::new(io::ErrorKind::TimedOut, "it did not finish in time")),
+            _ => return Err(io::Error::last_os_error()),
+        }
+        let mut code = 0u32;
+        // SAFETY: the handle is open and `code` is a live local.
+        if unsafe { GetExitCodeProcess(process.0, &mut code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(code)
     }
 
     /// Runs `exe` through the UAC "runas" verb with its console hidden. Blocks

@@ -1,6 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
-    "externalBin": ["binaries/captun-daemon", "binaries/xray"]
+    "externalBin": ["binaries/captun-daemon", "binaries/captun-web", "binaries/xray"],
+    "resources": {
+      "../dist/": "web/"
+    }
   }
 }

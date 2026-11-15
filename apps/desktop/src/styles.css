@@ -2937,6 +2937,10 @@ input[type="radio"] {
   .rule-rows {
     row-gap: 8px;
   }
+
+  .rows {
+    row-gap: 4px;
+  }
 }
 
 .confirm-text p {
@@ -3167,6 +3171,326 @@ input[type="radio"] {
   white-space: nowrap;
 }
 
+/* ---- Capture ----------------------------------------------------------- */
+
+/* The page fits the window; its list scrolls by itself. */
+.main.main-fit {
+  overflow: hidden;
+}
+
+.main > .capture-page {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.capture-page {
+  gap: 8px;
+}
+
+.capture-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.capture-recording {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.capture-recording-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.capture-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  min-height: 24px;
+  padding: 0 4px 0 9px;
+  border: 1px solid var(--rail);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.capture-chip-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.capture-chip-remove:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.capture-chip-note {
+  padding-right: 5px;
+  color: var(--warn);
+  font-size: var(--fs-xs);
+}
+
+.capture-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.capture-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.capture-filters .search {
+  flex: 1 1 200px;
+}
+
+.capture-filters select {
+  flex: 0 1 132px;
+  min-width: 0;
+}
+
+.search .search-clear {
+  width: 22px;
+  height: 22px;
+}
+
+/* The list: a frame the rows scroll inside, with a button over its corner. */
+.capture-table {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.capture-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow);
+  font-size: var(--fs-sm);
+  overscroll-behavior: contain;
+}
+
+/* Columns: time, device, website, kind, outbound, result, down, up, lasted.
+   Narrow windows keep the first ones that matter most. */
+.capture-cols {
+  display: grid;
+  grid-template-columns: 62px minmax(56px, 104px) minmax(0, 1fr) 70px 62px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+}
+
+.capture-col-wide {
+  display: none;
+}
+
+.capture-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 28px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.capture-body {
+  position: relative;
+}
+
+.capture-row {
+  position: absolute;
+  right: 0;
+  left: 0;
+  height: 30px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.capture-row:hover {
+  background: var(--bg-hover);
+}
+
+.capture-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.capture-row-stopped .capture-site-name {
+  color: var(--text-muted);
+}
+
+.capture-cols > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.capture-cols .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.capture-time {
+  color: var(--text-muted);
+}
+
+.capture-site {
+  white-space: nowrap;
+}
+
+.capture-site-more {
+  color: var(--text-faint);
+}
+
+.capture-empty {
+  margin: 0;
+  padding: 18px 12px;
+}
+
+.capture-new {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 2;
+  box-shadow: var(--shadow-pop);
+}
+
+.capture-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.capture-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ok);
+}
+
+.capture-live-paused {
+  color: var(--text-muted);
+}
+
+.capture-details {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.capture-details h3 {
+  margin: 0 0 6px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+/* One width for the names in every section, so the values line up. */
+.capture-details .facts {
+  grid-template-columns: 132px minmax(0, 1fr);
+}
+
+.capture-details .facts dd {
+  overflow-wrap: anywhere;
+}
+
+.capture-request {
+  margin: 0 0 8px;
+  overflow-wrap: anywhere;
+}
+
+.capture-header-name {
+  width: 1%;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.capture-header-value {
+  overflow-wrap: anywhere;
+}
+
+.modal-footer-fill {
+  flex: 1;
+}
+
+/* A phone's browser: time, website and result. */
+@media (max-width: 520px) {
+  .capture-cols {
+    grid-template-columns: 58px minmax(0, 1fr) 66px;
+  }
+
+  .capture-col-device,
+  .capture-col-size {
+    display: none;
+  }
+
+  .capture-filters {
+    flex-wrap: wrap;
+  }
+
+  .capture-filters .search {
+    flex-basis: 100%;
+  }
+
+  .capture-filters select {
+    flex: 1 1 0;
+  }
+}
+
+/* A wide browser: every column. */
+@media (min-width: 900px) {
+  .capture-cols {
+    grid-template-columns: 64px minmax(80px, 140px) minmax(0, 1fr) 52px minmax(70px, 120px) 72px 64px 64px 64px;
+  }
+
+  .capture-col-wide {
+    display: block;
+  }
+}
+
 /* ---- Compact window ---------------------------------------------------- */
 
 /* The window opens small: spacing tightens. Enlarging it loosens up again. */
@@ -3221,10 +3545,19 @@ input[type="radio"] {
   }
 }
 
-/* The default window: the title bar keeps the logo and the status dot, filled
-   while sharing and hollow when not (its tooltip says the rest), so the page
-   names fit beside the window buttons. */
-@media (max-width: 760px) {
+/* A browser up to about a tablet's width (the web version): with every page
+   named, the word beside the logo gives way, so the sharing pill says all of
+   what it has to say. */
+@media (max-width: 1040px) {
+  .brand-text {
+    display: none;
+  }
+}
+
+/* A window a little wider than it opens at: the title bar keeps the logo and
+   the status dot, filled while sharing and hollow when not (its tooltip says
+   the rest), so every page name fits beside the window buttons. */
+@media (max-width: 999px) {
   .brand-text {
     display: none;
   }
@@ -3261,7 +3594,7 @@ input[type="radio"] {
    page that is open, the others show their icon (their name stays for screen
    readers and shows on hover, see App.tsx). That leaves room to say "Sharing"
    or "Off" again. */
-@media (max-width: 700px) {
+@media (max-width: 839px) {
   .topnav-item:not([aria-current="page"]) .topnav-label {
     position: absolute;
     width: 1px;
@@ -3290,6 +3623,46 @@ input[type="radio"] {
   /* Sections wrap onto a second line rather than hide off the edge. */
   .subtabs {
     flex-wrap: wrap;
+  }
+}
+
+/* A phone's browser (the web version): every page by its icon alone, the open
+   one underlined, and sharing shown by the dot (its tooltip and screen
+   readers still say it). */
+@media (max-width: 480px) {
+  .topnav-item[aria-current="page"] .topnav-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .topnav-item {
+    padding: 0 8px;
+  }
+
+  .topbar-status-short {
+    display: none;
+  }
+
+  .topbar-status {
+    margin-right: 2px;
+    padding: 6px;
+  }
+
+  /* The recorded devices on a line of their own, the buttons under them. */
+  .capture-bar {
+    flex-wrap: wrap;
+  }
+
+  .capture-recording {
+    flex-basis: 100%;
+  }
+
+  .capture-actions {
+    margin-left: auto;
   }
 }
 
@@ -3678,6 +4051,162 @@ input[type="radio"] {
 .toast-action {
   display: block;
   margin-top: 4px;
+}
+
+/* ---- Manage from other devices (the web version beside the app) -------- */
+
+/* The password and port, under the switch they belong to. */
+.web-access-rows {
+  margin-left: 40px;
+}
+
+/* The same width whatever the hint beside it says. */
+.web-access-rows .input-with-button {
+  flex: none;
+  width: 200px;
+  max-width: 100%;
+}
+
+.web-access {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* One address a line: the address (a click copies it), its QR code, and
+   which network it is on. */
+.web-access-places {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.web-access-places li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.web-access-where {
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.web-access-print {
+  margin: 0;
+  font-size: 12px;
+}
+
+.web-access-print .mono {
+  display: block;
+  margin-top: 4px;
+  color: var(--text);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 520px) {
+  .web-access-rows {
+    margin-left: 0;
+  }
+}
+
+/* ---- The proxy server --------------------------------------------------- */
+
+/* Its settings, under the switch they belong to. Their hints run to a line
+   of their own, so each name sits beside its control, not halfway down. */
+.proxy-rows {
+  margin-left: 40px;
+  align-items: start;
+  row-gap: 10px;
+}
+
+.proxy-rows .row-label {
+  padding-top: 8px;
+}
+
+.proxy-rows .proxy-password {
+  flex: none;
+  width: 180px;
+  max-width: 100%;
+}
+
+/* What to enter on a device: each fact on a line, the addresses one under
+   another. */
+.proxy-facts {
+  align-items: baseline;
+  margin: 0;
+}
+
+.proxy-facts dd {
+  min-width: 0;
+}
+
+/* Captun is not running: why, and the button that starts it. */
+.proxy-down {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+/* Who uses it now, under a line of its own. */
+.proxy-users {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.proxy-users-head {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 13px;
+}
+
+.proxy-users-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.proxy-users-list li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.proxy-user-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Where each kind of device takes a proxy: the device, then the way there. */
+.proxy-howto {
+  margin: 0;
+}
+
+@media (max-width: 520px) {
+  .proxy-rows {
+    margin-left: 0;
+  }
 }
 
 /* ---- Joining the Wi-Fi by QR code -------------------------------------- */

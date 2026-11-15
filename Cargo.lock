@@ -472,6 +472,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "captun-adb",
  "captun-core",
  "captun-dhcp",
@@ -481,6 +482,7 @@ dependencies = [
  "captun-outbound",
  "captun-platform",
  "captun-policy",
+ "captun-sniff",
  "captun-usbdriver",
  "captun-xray",
  "chrono",
@@ -497,6 +499,7 @@ dependencies = [
 name = "captun-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "captun-core",
  "captun-ipc",
  "captun-platform",
@@ -550,6 +553,7 @@ name = "captun-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "captun-core",
  "captun-outbound",
  "captun-policy",

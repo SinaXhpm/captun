@@ -161,6 +161,7 @@ export function profileFor(config: Config, c: ClientView): ClientProfile {
     egress: c.egress ?? undefined,
     limit: c.limit ?? undefined,
     inspect_tls: c.inspect_tls,
+    capture: c.capture ?? false,
   };
 }
 

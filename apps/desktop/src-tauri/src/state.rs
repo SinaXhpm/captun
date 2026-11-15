@@ -8,14 +8,14 @@ use std::{
 
 use captun_core::{Config, config::ConfigError};
 use captun_ipc::{
-    CallError, DnsQueryBatch, DnsQueryLog, Endpoint, Event, IpcClient, Request, Response, Token, TokenError,
+    CallError, DnsQueryBatch, DnsQueryLog, Endpoint, Event, IpcClient, Request, Response, SettingsHome, Token, TokenError,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{RwLock, mpsc};
 
 use crate::{
-    error::{CommandError, NOT_THE_SERVICE},
+    error::{CommandError, ErrorKind, NOT_THE_SERVICE},
     paths,
     settings::{Loaded, Settings},
 };
@@ -28,6 +28,10 @@ const OLDER_SERVICE_STOPPING: &str =
 const OLDER_SERVICE_STOPPED: &str = "An older Captun service was running. It was stopped so the new one can start.";
 const OLDER_SERVICE_KEPT: &str =
     "An older Captun service is running and did not stop when asked. Restart the computer, then press Start.";
+/// The service starts with the computer, set up by another account: its
+/// key is that account's to read.
+const ANOTHER_ACCOUNTS: &str =
+    "Captun starts with this computer for another account. Only that account, or an administrator, can manage it from here.";
 
 /// Which run of an older service was asked to stop (by its token: each run
 /// writes a new one), and how that went.
@@ -54,6 +58,10 @@ pub(crate) struct ConnectionStatus {
     /// off), or another program answered in its place. Unlike `error`, never
     /// just "not running"; cleared once connected.
     pub(crate) service_notice: Option<String>,
+    /// The connected service keeps the settings itself (it starts with the
+    /// computer, or is a server's): this app reads them from it, and what
+    /// it saves is a copy.
+    pub(crate) settings_kept_by_service: bool,
 }
 
 /// The single service connection shared by all commands, and the saved
@@ -77,9 +85,13 @@ pub(crate) struct AppState {
 
 impl AppState {
     pub(crate) fn new() -> Self {
-        let endpoint = Endpoint::default_service();
-        let token_path = paths::token_path();
-        let settings = Settings::new();
+        Self::at(Endpoint::default_service(), paths::token_path(), Settings::new())
+    }
+
+    /// A state that connects at `endpoint` with the key in `token_path`
+    /// and keeps its settings in `settings`: the app has one of its own,
+    /// and each test one that touches nothing of the app.
+    fn at(endpoint: Endpoint, token_path: PathBuf, settings: Settings) -> Self {
         let (saved, notice) = match settings.load() {
             Loaded::Saved(config) => (Some(*config), None),
             Loaded::Missing => (None, None),
@@ -96,6 +108,7 @@ impl AppState {
             config_sync_error: None,
             settings_notice: notice,
             service_notice: None,
+            settings_kept_by_service: false,
         };
         Self {
             client: RwLock::new(None),
@@ -110,6 +123,16 @@ impl AppState {
 
     pub(crate) fn token_path(&self) -> &Path {
         &self.token_path
+    }
+
+    /// Where the service listens, as the web version is told too.
+    pub(crate) fn endpoint(&self) -> &str {
+        self.endpoint.as_str()
+    }
+
+    /// What the saved settings say about the web version.
+    pub(crate) async fn web_settings(&self) -> captun_core::config::WebConfig {
+        self.saved.lock().await.as_ref().map(|config| config.web).unwrap_or_default()
     }
 
     /// The saved settings, or defaults when nothing has been saved yet.
@@ -173,12 +196,24 @@ impl AppState {
         }
     }
 
-    /// Settles a fresh connection before any command can use it: the service
-    /// gets the saved settings, or, with nothing saved yet, its settings are
-    /// saved as they are.
-    async fn hand_over(&self, client: &IpcClient) -> Option<String> {
+    /// Settles a fresh connection before any command can use it. A service
+    /// this app started (or one that keeps its own settings but has none
+    /// yet) gets the saved settings; with nothing saved yet, its settings
+    /// are saved as they are. A service that keeps the settings itself is
+    /// never handed any: its own are read and kept here as a copy. Returns
+    /// who keeps them, and what went wrong if something did.
+    async fn hand_over(&self, client: &IpcClient) -> (SettingsHome, Option<String>) {
+        let home = match client.call(Request::GetStatus).await {
+            Ok(Response::Status(status)) => status.settings,
+            // A service that cannot say is one from before it could keep any.
+            _ => SettingsHome::App,
+        };
         let mut saved = self.saved.lock().await;
-        match saved.clone() {
+        let ours = match home {
+            SettingsHome::Service => None,
+            SettingsHome::App | SettingsHome::ServiceEmpty => saved.clone(),
+        };
+        let problem = match ours {
             Some(config) => match client.call(Request::SetConfig(Box::new(config))).await {
                 Ok(Response::Ok) => None,
                 Ok(other) => Some(format!("Unexpected response from the service: {other:?}")),
@@ -194,6 +229,26 @@ impl AppState {
                 Ok(other) => Some(format!("Unexpected response from the service: {other:?}")),
                 Err(e) => Some(format!("Cannot read the service's settings: {e}")),
             },
+        };
+        (home, problem)
+    }
+
+    /// Brings the settings of a service that keeps its own back into this
+    /// app's file, before that service is removed. With no service running,
+    /// the copy this app kept as it went is what there is.
+    pub(crate) async fn take_settings_back(&self, app: &AppHandle) -> Result<(), CommandError> {
+        let mut saved = self.saved.lock().await;
+        match self.call(Request::GetConfig).await {
+            Ok(Response::Config(config)) => {
+                self.persist(&mut saved, &config).map_err(|e| {
+                    CommandError::new(ErrorKind::Internal, format!("The settings could not be saved in this app, so nothing was changed: {e}"))
+                })?;
+                self.update_status(app, |s| s.settings_notice = None);
+                Ok(())
+            }
+            Ok(other) => Err(CommandError::unexpected(&other)),
+            Err(e) if e.code == ErrorKind::NotConnected => Ok(()),
+            Err(e) => Err(e),
         }
     }
 
@@ -233,10 +288,16 @@ impl AppState {
     }
 
     async fn connect_once(&self, app: &AppHandle) -> Result<(IpcClient, mpsc::Receiver<Event>), Failure> {
-        let token = Token::read(&self.token_path).map_err(|e| match e {
-            TokenError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound => Failure::NotRunning,
-            other => Failure::Other(other.to_string()),
-        })?;
+        let token = match Token::read(&self.token_path) {
+            Ok(token) => token,
+            Err(TokenError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => return Err(Failure::NotRunning),
+            // The key of a service that starts with the computer is for
+            // the account that set it up.
+            Err(TokenError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied && crate::boot::installed().await => {
+                return Err(Failure::Notice(ANOTHER_ACCOUNTS));
+            }
+            Err(other) => return Err(Failure::Other(other.to_string())),
+        };
         match IpcClient::connect(&self.endpoint, &token).await {
             Ok(connected) => Ok(connected),
             // It keeps the name the new service needs: stop it, then the
@@ -340,7 +401,7 @@ pub(crate) fn spawn_connection_loop(app: AppHandle) {
                 match state.connect_once(&app).await {
                     Ok((client, events)) => {
                         let version = client.service_version().to_owned();
-                        let sync_error = state.hand_over(&client).await;
+                        let (home, sync_error) = state.hand_over(&client).await;
                         if let Some(message) = &sync_error {
                             tracing::warn!("{message}");
                         }
@@ -352,6 +413,7 @@ pub(crate) fn spawn_connection_loop(app: AppHandle) {
                             s.service_notice = None;
                             s.config_pending &= sync_error.is_some();
                             s.config_sync_error = sync_error;
+                            s.settings_kept_by_service = home != SettingsHome::App;
                         });
                         forward_events(app.clone(), events);
                     }
@@ -379,6 +441,11 @@ async fn after_service_lost(app: AppHandle) {
     }
     let backend = captun_platform::default_backend();
     if !backend.state().await.is_ok_and(|state| state.running) {
+        return;
+    }
+    // A service is back already (it was started again, or one that starts
+    // with the computer took over): the hotspot is its to run.
+    if app.state::<AppState>().status().connected {
         return;
     }
     tracing::warn!("the service stopped while sharing; turning the hotspot off so devices do not go out directly");
@@ -519,6 +586,121 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// What a stand-in service was asked, in order.
+    type Asked = Arc<Mutex<Vec<String>>>;
+
+    /// A service of today's protocol with `settings` of its own, that says
+    /// `home` keeps them, takes whatever it is handed and stops when asked.
+    fn spawn_service(endpoint: &Endpoint, token: Token, home: SettingsHome, settings: Config, asked: Asked) {
+        use captun_ipc::{ClientFrame, ServerFrame, ServiceStatus, handshake};
+        let mut listener = IpcListener::bind(endpoint, &PipeAccess::InteractiveUsers).unwrap();
+        tokio::spawn(async move {
+            let settings = Arc::new(Mutex::new(settings));
+            while let Ok(stream) = listener.accept().await {
+                let (token, settings, asked) = (token.clone(), settings.clone(), asked.clone());
+                let (mut rx, mut tx) = split::<_, ClientFrame, ServerFrame>(stream);
+                if handshake::accept(&mut rx, &mut tx, &token, "0.1.0").await.is_err() {
+                    continue;
+                }
+                while let Ok(Some(ClientFrame::Request { id, request })) = rx.next().await {
+                    let (name, answer, stop) = match request {
+                        Request::GetStatus => {
+                            // Only who keeps the settings matters here.
+                            let status: ServiceStatus = serde_json::from_value(json!({
+                                "service_version": "0.1.0", "platform": "test", "uptime_secs": 1,
+                                "hotspot": { "state": "stopped", "ssid": null, "interface": null, "gateway": null, "max_clients": null, "error": null },
+                                "clients_online": 0, "dns_running": false,
+                                "capabilities": { "hotspot": true, "band_selection": true, "per_client_routing": true, "tls_inspection": false, "wifi_isolation": false, "notes": [] },
+                                "settings": home,
+                            }))
+                            .unwrap();
+                            ("get_status", Response::Status(Box::new(status)), false)
+                        }
+                        Request::GetConfig => ("get_config", Response::Config(Box::new(lock(&settings).clone())), false),
+                        Request::SetConfig(config) => {
+                            *lock(&settings) = *config;
+                            ("set_config", Response::Ok, false)
+                        }
+                        Request::Shutdown => ("shutdown", Response::Ok, true),
+                        _ => ("other", Response::Ok, false),
+                    };
+                    lock(&asked).push(name.to_owned());
+                    tx.send(&ServerFrame::Response { id, result: Ok(answer) }).await.unwrap();
+                    if stop {
+                        // Gone, name and all.
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn named(ssid: &str) -> Config {
+        let mut config = Config::default();
+        config.hotspot.ssid = ssid.into();
+        config
+    }
+
+    /// An app state of its own in a new folder, with `saved` as its settings.
+    fn state_with(name: &str, endpoint: Endpoint, saved: Option<&Config>) -> (AppState, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("captun-desktop-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings::at(None, &dir);
+        if let Some(config) = saved {
+            settings.save(config).unwrap();
+        }
+        (AppState::at(endpoint, dir.join("no-key"), settings), dir)
+    }
+
+    /// The rule that keeps both sides' settings safe: a service this app
+    /// started gets the app's; one that keeps its own is never handed any,
+    /// and the app takes a copy of its instead; one that keeps its own but
+    /// has none yet takes the app's as its own.
+    #[tokio::test]
+    async fn settings_go_to_a_service_that_keeps_none_and_come_from_one_that_keeps_its_own() {
+        for (home, service_ends_with, app_ends_with, pushed) in [
+            (SettingsHome::App, "The app's", "The app's", true),
+            (SettingsHome::ServiceEmpty, "The app's", "The app's", true),
+            (SettingsHome::Service, "The service's", "The service's", false),
+        ] {
+            let name = format!("{home:?}").to_lowercase();
+            let endpoint = test_endpoint(&name);
+            let token = Token::generate();
+            let asked = Asked::default();
+            spawn_service(&endpoint, token.clone(), home, named("The service's"), asked.clone());
+            let (state, dir) = state_with(&name, endpoint.clone(), Some(&named("The app's")));
+            let (client, _events) = IpcClient::connect(&endpoint, &token).await.unwrap();
+
+            let (told, problem) = state.hand_over(&client).await;
+            assert_eq!((told, problem), (home, None));
+            assert_eq!(lock(&asked).contains(&"set_config".to_owned()), pushed, "{home:?}: {:?}", lock(&asked));
+            let Ok(Response::Config(service)) = client.call(Request::GetConfig).await else { panic!("no settings") };
+            assert_eq!(service.hotspot.ssid, service_ends_with, "{home:?}");
+            assert_eq!(state.saved_or_default().await.hotspot.ssid, app_ends_with, "{home:?}");
+            // And what is on disk is what the app holds: the next start reads it.
+            let Loaded::Saved(on_disk) = Settings::at(None, &dir).load() else { panic!("nothing saved") };
+            assert_eq!(on_disk.hotspot.ssid, app_ends_with, "{home:?}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// With nothing saved yet (a first run), the app keeps what the service
+    /// has, whoever keeps the settings.
+    #[tokio::test]
+    async fn an_app_with_no_settings_yet_takes_the_services() {
+        let endpoint = test_endpoint("first-run");
+        let token = Token::generate();
+        let asked = Asked::default();
+        spawn_service(&endpoint, token.clone(), SettingsHome::App, named("The service's"), asked.clone());
+        let (state, dir) = state_with("first-run", endpoint.clone(), None);
+        let (client, _events) = IpcClient::connect(&endpoint, &token).await.unwrap();
+        assert_eq!(state.hand_over(&client).await, (SettingsHome::App, None));
+        assert!(!lock(&asked).contains(&"set_config".to_owned()));
+        assert_eq!(state.saved_or_default().await.hotspot.ssid, "The service's");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

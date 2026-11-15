@@ -145,6 +145,8 @@ export interface ClientProfile {
   limit?: RateLimit | null;
   inspect_tls: boolean;
   tls_consent?: TlsConsent | null;
+  /** Its connections are recorded for the Capture page (kept in the service's memory only). */
+  capture?: boolean;
 }
 
 export type BlockResponse = "nx_domain" | "null_ip" | "refused";
@@ -193,6 +195,30 @@ export interface PortalConfig {
   password?: string | null;
   show_terms: boolean;
   session_hours: number;
+}
+
+/** Captun's pages in a browser on other devices: the web version. */
+export interface WebConfig {
+  /** The native app runs it for other devices on this computer's networks. */
+  enabled: boolean;
+  /** The port it listens on. */
+  port: number;
+  /** Devices on the networks Captun shares may open it too. */
+  devices: boolean;
+}
+
+/** The proxy server: devices and apps that name this computer as their proxy. */
+export interface ProxyConfig {
+  enabled: boolean;
+  /** The port it listens on, for both kinds of proxy. */
+  port: number;
+  /** Other devices on this computer's networks may use it; else only programs on this computer. */
+  other_devices: boolean;
+  socks5: boolean;
+  http: boolean;
+  /** The name and password it asks for; both or neither. */
+  username?: string;
+  password?: string;
 }
 
 export type UdpPolicy = "native" | "block" | { via: EgressId };
@@ -276,6 +302,9 @@ export interface Config {
   dns: DnsConfig;
   tls_inspection: TlsInspectionConfig;
   portal: PortalConfig;
+  web: WebConfig;
+  /** Absent in settings saved before there was a proxy server. */
+  proxy?: ProxyConfig;
   egress: EgressConfig[];
   group?: GroupConfig[];
   client?: ClientProfile[];
@@ -339,8 +368,73 @@ export interface ServiceStatus {
   xray: XrayStatus;
   routing: RoutingStatus;
   local_access: LocalAccessStatus;
+  /** Whether the firewall lets other devices in to the web version the native app runs. */
+  web_access?: WebAccessStatus;
+  /** How the proxy server stands; absent from a service older than it. */
+  proxy?: ProxyStatus;
+  /** Who keeps the settings: the app that started the service, or the service itself. */
+  settings?: "app" | "service" | "service_empty";
   /** Each outbound's last health check. */
   egress_health?: EgressHealth[];
+}
+
+export type ProxyState = "off" | "starting" | "running" | "failed";
+
+/** How the proxy server stands, and where other devices find it. */
+export interface ProxyStatus {
+  state: ProxyState;
+  port: number | null;
+  /** Why it is not running. */
+  error: string | null;
+  /** This computer's addresses another device enters as its proxy, the likeliest first. */
+  addresses: ProxyAddress[];
+  /** How many devices used it in the last few minutes. */
+  devices: number;
+}
+
+export interface ProxyAddress {
+  address: string;
+  /** The adapter it is on, by the name the system shows. */
+  adapter: string;
+  kind: InterfaceKind;
+  /** On the adapter this computer's own internet comes through. */
+  main: boolean;
+}
+
+export type WebAccessState = "off" | "opening" | "open" | "failed";
+
+/** How the firewall stands for the web version, as the service says it. */
+export interface WebAccessStatus {
+  state: WebAccessState;
+  port: number | null;
+  error: string | null;
+}
+
+/** One address other devices open the web version at. */
+export interface WebAddress {
+  address: string;
+  /** The adapter it is on, by the name the system shows. */
+  adapter: string;
+  /** What that adapter is; other devices never see a virtual machine's. */
+  kind: InterfaceKind;
+  /** On the adapter this computer's own internet comes through. */
+  main: boolean;
+}
+
+/** How the web version beside the native app stands, as the app says it. */
+export interface WebAccess {
+  /** Whether this copy of Captun came with its web version. */
+  available: boolean;
+  state: "off" | "waiting" | "running" | "failed";
+  /** What it waits for, why it failed, or what was left undone while it runs. */
+  message: string | null;
+  port: number;
+  /** Nobody signs in from another device before an admin password is set. */
+  password_set: boolean;
+  /** This computer's addresses, the likeliest first. */
+  addresses: WebAddress[];
+  /** The SHA-256 fingerprint of the certificate a browser asks about the first time. */
+  fingerprint: string | null;
 }
 
 export type LocalAccessState = "idle" | "active" | "failed" | "unsupported";
@@ -420,6 +514,10 @@ export interface ClientView {
   limit: RateLimit | null;
   inspect_tls: boolean;
   tls_consented: boolean;
+  /** Its connections are recorded for the Capture page (HTTPS inspection records them too). */
+  capture?: boolean;
+  /** It reaches Captun through the proxy server rather than on a network Captun shares. */
+  via_proxy?: boolean;
   randomized_mac: boolean;
   first_seen_ms: number;
   last_seen_ms: number;
@@ -593,7 +691,84 @@ export type IpcEvent =
   | { kind: "config_changed" }
   | { kind: "dns_queries"; data: DnsQueryBatch }
   /** How an update of the online lists goes: when it starts, after each list, and when it is over. */
-  | { kind: "lists"; data: ListsProgress };
+  | { kind: "lists"; data: ListsProgress }
+  /** Recorded connections that started, changed or ended: a few times a second at most. */
+  | { kind: "capture"; data: CaptureBatch };
+
+// ---- Capture ------------------------------------------------------------
+
+/** How a recorded connection's website was learned. */
+export type NameSource = "tls" | "http" | "proxy" | "lookup";
+
+/** Where a recorded connection stands. */
+export type FlowState = "open" | "ended" | "failed" | "refused";
+
+/** What an HTTPS connection's opening (the TLS ClientHello) says. */
+export interface TlsHello {
+  sni?: string | null;
+  /** Protocols offered in it (h2, http/1.1). */
+  alpn: string[];
+  /** Encrypted ClientHello: `sni` is only an outer name then. */
+  ech: boolean;
+}
+
+/** A plain HTTP request's head; headers that carry passwords or sign-ins say "(left out)". */
+export interface HttpHead {
+  method: string;
+  path: string;
+  host?: string | null;
+  headers: [string, string][];
+}
+
+/**
+ * One connection of a device whose connections are recorded. Sent when it is
+ * decided, about once a second while it is open and carries anything, and
+ * once more when it ends: the entry with the same `id` replaces the one before.
+ */
+export interface CapturedFlow {
+  id: number;
+  at_ms: number;
+  client: MacAddr | null;
+  client_ip: IpAddr;
+  protocol: Protocol;
+  /** Where the device sent it: an address, or the name it gave a proxy. */
+  host: string;
+  port: number;
+  name?: string | null;
+  name_from?: NameSource | null;
+  tls?: TlsHello | null;
+  http?: HttpHead | null;
+  verdict: RuleVerdict;
+  /** Why it was stopped, in a few words. */
+  reason?: string | null;
+  /** The rule that decided, by its name. */
+  rule?: string | null;
+  outbound?: EgressId | null;
+  state: FlowState;
+  dial_ms?: number | null;
+  ended_ms?: number | null;
+  sent: number;
+  received: number;
+  /** How it ended, when not the ordinary way. */
+  error?: string | null;
+  /** Opening bytes the service keeps for the Wireshark file (none for UDP). */
+  opening: number;
+}
+
+/** Recorded connections, oldest first, and how many were left out. */
+export interface CaptureBatch {
+  /** The service's record these come from: another one means the one before is gone (the service started again, or it was cleared). */
+  run: number;
+  flows: CapturedFlow[];
+  dropped: number;
+}
+
+/** A file for Wireshark of recorded connections' openings, in base64. */
+export interface PcapFile {
+  data: string;
+  flows: number;
+  left_out: number;
+}
 
 // ---- GUI shell (src-tauri) -----------------------------------------------
 
@@ -658,6 +833,21 @@ export interface ConnectionStatus {
    * is being or was stopped, or another program answered in its place.
    */
   service_notice: string | null;
+  /**
+   * The connected service keeps the settings itself (it starts with the
+   * computer, or is a server's); this app reads them from it.
+   */
+  settings_kept_by_service?: boolean;
+}
+
+/** Whether Captun's service is set to start with the computer, as the system says. */
+export interface BootService {
+  /** Whether this system and this copy of Captun can do it. */
+  supported: boolean;
+  /** Why not, in plain words. */
+  reason: string | null;
+  installed: boolean;
+  running: boolean;
 }
 
 export type CommandErrorCode =

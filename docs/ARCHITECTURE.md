@@ -21,7 +21,8 @@ inspection.
 - **The service** (`crates/captun-daemon`) runs elevated and is the only
   component that touches the network. Started by the GUI
   (`--settings-from-gui`), it keeps the settings in memory only and writes no
-  file. Run on its own, it keeps them in a config file (`--config`).
+  file. Run on its own (started with the computer, see below, or on a
+  server), it keeps them in a config file (`--config`).
 - **The service's log** (`captun-daemon.log` in `%ProgramData%\Captun`,
   `/var/log/captun` or `/Library/Logs/Captun`) starts afresh once it holds
   16 MiB, and the two before it are kept as `.1` and `.2`, so whatever devices
@@ -49,6 +50,58 @@ inspection.
   accepts (`Event::ConfigChanged`) is saved again. A file that cannot be opened
   (from another account or computer) is renamed `captun.settings.unreadable`,
   never overwritten.
+- **Started with the computer** ("Start with the computer", Settings →
+  General, off by default), the service is a service of the system
+  instead: a Windows service run as LocalSystem, or a systemd unit run as
+  root, both started automatically and started again when they fail. It
+  then keeps the settings itself, in `captun.toml` in its own data folder
+  (administrators' or root's alone), turns on what they say comes up with
+  it, and needs neither the GUI nor anyone signed in. A computer that has
+  just started may not have its own internet yet, or the adapter to share
+  on: what fails to come up is tried again every 15 s for five minutes,
+  unless someone started or stopped it meanwhile (`Hub::autostart`).
+  - **Who keeps the settings** is asked, never assumed: the service says
+    it in `ServiceStatus::settings` (`SettingsHome`). `App`: the GUI hands
+    its own over, as above. `Service`: the GUI is handed none of the work;
+    it reads the service's and keeps them as a copy (still encrypted),
+    for the web version beside it and for the day this is turned off, and
+    it refuses changes while the service is stopped, as there would be
+    nowhere to put them. `ServiceEmpty`: a service with a file of its own
+    that does not exist yet takes the first settings it is given as its
+    own, and only then turns anything on; that is how the GUI's settings
+    become the service's when this is turned on.
+  - **Turning it on** runs the service program once, with an
+    administrator's or root's rights (`--install-service
+    --take-settings-from-app`, and on Windows `--allow-user <SID>`). That
+    job registers the service (`captun_platform::boot_service`), stops a
+    service the GUI started the way the GUI would (it holds the pipe's
+    name), removes settings an earlier service of the system left, and
+    starts the new one. A declined administrator prompt changes nothing.
+    The GUI learns how it went from the system, not from the job.
+  - **Turning it off** first reads the service's settings into the GUI's
+    own file, then runs `--remove-service` the same way. The service's
+    file stays until a service the GUI starts next takes it into memory
+    and removes it, as it does with settings files of old versions.
+  - **Who may manage it:** the account that turned it on, and
+    administrators. The service is started for that account
+    (`--allow-user`, `--owner-uid`), so its key and pipe are that
+    account's as before. On Windows the service's own access list gives
+    that account the right to start and stop it, and nobody but
+    administrators the right to change or remove it, so Start in the GUI
+    needs no administrator prompt; on Linux starting it goes through
+    polkit. Another account's GUI is told whose it is.
+  - **On Windows** the program follows the service protocol by itself
+    (`--service`, which only Windows passes): it reports "running" once
+    its pipe is open, stops cleanly when Windows asks (a stop, or the
+    computer shutting down), and reports a failure with its exit code. A
+    stop the GUI asked for is a clean stop too, so Windows does not start
+    it again. The installer stops the service before it replaces its
+    files and starts it after; the uninstaller removes it.
+  - **On Linux** the unit is written to `/etc/systemd/system` by the job,
+    so it works for a package or a hand-built copy alike; an AppImage is
+    refused (nothing of it is there when the computer starts). The
+    desktop packages start it again after an upgrade and remove it when
+    they are removed. macOS: not yet.
 - **IPC** (`crates/captun-ipc`): newline-delimited JSON, protocol version 2.
   Each connection opens with a mutual proof of a 256-bit per-run token, which
   never crosses the connection (`handshake`): the GUI sends a random nonce, the
@@ -105,7 +158,7 @@ inspection.
 | `captun-outbound` | The `Outbound` trait and its implementations: `Direct` (pinned to an interface with `IP_UNICAST_IF` / `SO_BINDTODEVICE` / `IP_BOUND_IF`), SOCKS5 (auth + UDP ASSOCIATE), HTTP CONNECT over TCP or TLS (HTTPS proxies, certificate checked against the bundled Mozilla roots), `Block`, chaining through `via`, and `Unavailable` for egresses that must fail closed. `Direct` looks names up on the system's resolver for at most 5 s, at most 16 at once for devices' traffic and 8 more kept for the service's own connections (a proxy's server named by host, list downloads), so slow names devices ask for never hold those up (getaddrinfo cannot be stopped, so a stalled one keeps its place until it ends rather than taking more of the shared blocking threads), and `udp_session_to` opens only the socket the target's address family needs; a SOCKS5 proxy opens its relay with it, so a UDP flow through Xray holds one UDP socket, not two. `fetch` downloads a file over HTTP(S) through any of them (online lists). |
 | `captun-xray` | VPN-link egresses through a supervised [Xray-core] sidecar: turns parsed links into Xray JSON, runs the program with the config on stdin, gives every egress its own loopback SOCKS5 inbound with per-run credentials, restarts it with backoff, and scrubs secrets from its log lines. On Windows it runs Xray at low integrity, and settings that would make Xray use files on this computer are refused (`captun_core::link::xray_settings_problem`). Tested end to end against the real program. |
 | `captun-dns` | DNS server (UDP+TCP) with blocklist, overrides, TTL-aware cache and per-device upstreams over UDP/TCP/DoT/DoH. Each query leaves the way the device's rules send its name (by default the device's own egress), so DNS never leaks around a proxy, and names the rules block are answered as blocked. The service runs one resolver, listening at each shared network's gateway while that network is up: the hotspot's address and cable sharing's, whose DHCP names it as the devices' DNS. |
-| `captun-engine` | The routing engine. Userspace TCP stacks (smoltcp: retransmission on timers, fast retransmit, CUBIC congestion control, resets for unknown connections), one per processor, answer every connection a device opens and UDP flows are kept in a table; a `Dispatcher` classifies each flow (admission, rules, egress), and it is relayed through the chosen egress with per-client bandwidth limits and byte accounting. UDP an egress cannot carry (a SOCKS5 proxy that answers UDP ASSOCIATE with "command not supported", which the outbound remembers for a minute, or `udp = "block"`) is refused with ICMP port unreachable rather than dropped silently, so browsers give up on QUIC at once and use HTTPS over TCP. A failed flow keeps refusing its datagrams for 5 s before the egress is tried again, and nothing ever goes out another way. A SOCKS5/HTTP-CONNECT **inbound** drives the same path for traffic that arrives already proxied (reverse tethering). Fully tested without a packet device. |
+| `captun-engine` | The routing engine. Userspace TCP stacks (smoltcp: retransmission on timers, fast retransmit, CUBIC congestion control, resets for unknown connections), one per processor, answer every connection a device opens and UDP flows are kept in a table; a `Dispatcher` classifies each flow (admission, rules, egress), and it is relayed through the chosen egress with per-client bandwidth limits and byte accounting. UDP an egress cannot carry (a SOCKS5 proxy that answers UDP ASSOCIATE with "command not supported", which the outbound remembers for a minute, or `udp = "block"`) is refused with ICMP port unreachable rather than dropped silently, so browsers give up on QUIC at once and use HTTPS over TCP. A failed flow keeps refusing its datagrams for 5 s before the egress is tried again, and nothing ever goes out another way. A SOCKS5/HTTP **inbound** drives the same path for traffic that arrives already proxied: reverse tethering, and the proxy server (see *The proxy server* below). Fully tested without a packet device. |
 | `captun-platform` | Hotspot backends (Windows: Mobile hotspot, falling back to the WLAN hosted network; Linux: NetworkManager, falling back to hostapd; macOS: observes the system's Internet Sharing) and interface discovery. The routing engine and capture steer by interface name, so any adapter the computer itself uses for internet (Ethernet, Wi-Fi, a VPN adapter) is a `direct` egress like any other. |
 | `captun-adb` | Captun's **built-in adb**: a native USB Android Debug Bridge client (via [`adb_client`] over libusb, compiled into the service — device discovery, CNXN/AUTH with a persistent RSA key, shell, install), so no external `adb` binary or Android platform-tools is needed. Drives no-app reverse tethering (the phone uses this computer's internet over the RNDIS/NCM link), with a post-session safety notice. Operations are modelled as pure, unit-tested `AdbOp` plans. |
 | `captun-usbdriver` | Captun's **USB driver for Android phones** on Windows: an INF that binds Windows' own WinUSB to every phone's USB debugging (ADB) interface by its compatible ID, a catalog for it signed on the computer with a one-off certificate whose key is destroyed once it has signed, and installing, removing and detecting it over the certificate stores, the driver store and the devices plugged in (see [USB driver for phones on Windows](#usb-driver-for-phones-on-windows)). Elsewhere it reports that no driver is needed. |
@@ -182,6 +235,7 @@ inspection.
 | USB to phone (reverse tethering) | ✅ | ✅ (NetworkManager told never to route through the phone) | untested | — | — |
 | Per-device routing, limits | engine (WinDivert capture, ICS's copies dropped), works on a phone | engine (policy routing), experimental | planned (pf + utun) | planned (root) | — |
 | What devices can reach (this computer, each other, home network) | WinDivert + firewall rule; device to device over Wi-Fi is up to the driver | iptables + the access point's isolation | not yet | — | — |
+| Starts with the computer, without the app | a Windows service (written, not yet run as one on a real PC) | a systemd unit | not yet | — | — |
 
 **On a MikroTik router (RouterOS 7 container), experimental.** Tested on
 RouterOS 7.25.1 CHR (x86) under QEMU/KVM: the router's `container` package
@@ -195,9 +249,8 @@ routing engine, while the router's own DHCP stays off on that bridge.
 history survive a new image. Images are plain `docker save` tars for amd64
 and arm64 (most new MikroTik models), built from Ubuntu 22.04's base with
 `ip`, `iptables` and `sysctl`. The router's Wi-Fi stays RouterOS's: Captun
-manages the devices on the bridge, not the radio. Not yet tried on real
-hardware, and there is no way to manage it there but the settings file until
-the web version exists.
+manages the devices on the bridge, not the radio. It is managed through the
+web version (see *The web version* below). Not yet tried on real hardware.
 
 ## What Captun needs on each system
 
@@ -454,6 +507,60 @@ most about 5 s late, with nothing to undo; Resume clears it at once.
 end of its hours to their start (every day), put first among the rules so
 nothing below lets the device through. Two equal times (all day) are
 refused. It stays visible, and editable, on the Rules page.
+
+### Recording connections (the Capture page)
+
+A device can be **recorded** (`ClientProfile::capture`, a switch in its
+dialog or a chip on the Capture page); a device whose HTTPS is inspected is
+recorded too (`PolicyEngine::captures`). For each connection such a device
+opens, the Capture page shows where it went, how it was decided and what it
+carried, as it happens.
+
+- **The engine.** `Dispatcher::records(ip)` is asked of every new flow, from
+  memory (nothing is looked up while no device is recorded). A recorded
+  device's TCP flows are read for their opening (`peek_opening`: a TLS
+  ClientHello or an HTTP request head, as for name rules) even when no rule
+  needs a name, which may delay a protocol whose server speaks first by up to
+  half a second. After `dispatch_device`, `Dispatcher::record` gets the
+  request, the opening and the decision; for a flow let through it returns a
+  `FlowRecord` that the engine tells when the outbound answered (handing it
+  the `FlowBytes` it counts the flow's own bytes in) and how the flow ended.
+  A flow whose task stops with the engine says so.
+- **The service** (`capture.rs`) keeps, per connection: the device and its
+  address, where it went (an address, or the name given to a proxy), the
+  website and how it was learned (SNI, `Host`, the proxy's name, or the name
+  the device looked the address up by), the HTTPS opening's SNI, ALPN and
+  ECH, a plain HTTP request's method, path and headers, the verdict and in
+  plain words why, the rule by name, the outbound, the time to connect, the
+  bytes each way and how it ended. The newest 5,000 (24 MB at most) are kept
+  in the service's memory only, whether an app is connected or not, with
+  the first 4 KB of each recognised opening for the Wireshark file: an HTTPS
+  opening as it came, or a web request's head alone (what follows it, such
+  as a form's password, is never kept). The values of `Authorization`,
+  `Proxy-Authorization`, `Cookie` and `Set-Cookie` are never kept either:
+  the headers say "(left out)" and the kept head holds stars of the same
+  length. An opening Captun did not recognise is not kept at all.
+  Connections to the hub's own DNS are left out; the lookup log has them.
+- **To the app:** what changed goes as `Event::Capture` batches every 250 ms
+  (1 MB at most each; the rest follows), open connections' byte counts are
+  read again every second, and `GetCapture` gives the whole record (the
+  newest that fit in 3.5 MB). Each batch names its record (`run`): another
+  one (the service started again, or someone cleared it with `ClearCapture`)
+  tells every window and browser to start over.
+- **The Wireshark file** (`pcap.rs`, `CapturePcap { ids }`): Captun relays
+  connections rather than capturing packets, so each kept opening is rebuilt
+  as the packets that would have carried it: the TCP handshake, the opening
+  in segments, and a reset when it was refused out loud. Raw IP packets
+  (LINKTYPE_RAW) with correct checksums; the device's port is made up, and a
+  destination given by name is put at an address kept for documentation. One
+  file holds 2 MB at most.
+- **The page** keeps up to 5,000 connections, oldest at the top, and draws
+  only the rows in view. While it is scrolled to the bottom it stays there as
+  new ones come; scrolled up, it holds still and offers the new ones. Pause
+  freezes it. It filters by words, device, kind (HTTPS, HTTP, other TCP, UDP)
+  and result, opens everything known about a connection (the arrow keys step
+  through), and exports what the filters show as CSV, JSON or the Wireshark
+  file.
 
 ### What the app adds on its own
 
@@ -903,11 +1010,22 @@ and lifts them on shutdown.
   devices apart, so the hotspot restarts when that setting changes.
 - **Elsewhere:** not enforced yet (`local_access` says "unsupported").
 
+**Captun's web version** is the one thing on this computer devices can be
+let through to while it stays closed to them otherwise (`web.devices`, the
+port `web.port`; `ReachConfig::web_port`). On Windows the local-layer rule
+spares TCP to that port at the gateway beside DHCP and DNS, and the firewall
+rule for that network (same name and group as the one for the whole
+computer) is made for that port only. On Linux the `INPUT` chain returns
+TCP to that port at the gateway before it drops the rest. With this
+computer open to devices anyway, nothing is added. Only IPv4: the web
+version listens on IPv4 addresses.
+
 The routing engine refuses the same destinations itself (`ReachView`, a TCP
-reset or "port unreachable"). This covers flows that reach it anyway, such as
-a phone on USB asking its proxy for this computer or for `localhost`. No device
-may ever reach this computer's loopback, whatever the settings: the packet
-parser drops such packets, and the dispatcher refuses them.
+reset or "port unreachable"), and lets the web version's port through the
+same way. This covers flows that reach it anyway, such as a phone on USB
+asking its proxy for this computer or for `localhost`. No device may ever
+reach this computer's loopback, whatever the settings: the packet parser
+drops such packets, and the dispatcher refuses them.
 
 ## The web version
 
@@ -951,6 +1069,51 @@ browser, and the window buttons are not drawn.
 - **Settings.** With the native app keeping them, a change made in the
   browser reaches the service, whose `ConfigChanged` makes the app save it.
   Without the app the service keeps them in its own file (`--config`).
+- **Beside the native app** ("Manage from other devices", Settings →
+  General, off by default; `web` in the settings). The installed app ships
+  `captun-web` next to itself and the built pages as a resource (`web/`),
+  and its `web.rs` runs the program for as long as `web.enabled` is on:
+  as the user, with no rights of its own, on every IPv4 address of this
+  computer at `web.port` (7373), its password hash and certificate in the
+  user's own Captun folder.
+  - **It stops with the app.** It is started with a pipe for its input that
+    the app holds (`--stop-with-parent`): closing the pipe stops it, and so
+    does the app ending in any way, as the system closes the pipe then. One
+    that stops by itself (its port taken, say) is said in the card in its
+    own words and started again every 15 s.
+  - **Who gets in.** `--local-only` turns away every address that is not
+    private, link-local, carrier NAT space or this computer itself, before
+    anything is read from it, whatever a router forwards. Nobody signs in
+    before a password is set, which only the app can do: the first one too
+    (`captun-web --set-password`, the password on its input, never among
+    its arguments; the app needs no old password, being this computer's
+    own). The card shows the addresses to open, each also as a QR code, and
+    the certificate's SHA-256 fingerprint to compare with what the browser
+    shows when it warns the first time. Every device on a network this
+    computer is on can reach the sign-in page while the switch is on (wrong
+    passwords lock an address out for longer and longer); the card says to
+    turn it off on a network one does not trust.
+  - **The firewall.** On Windows a program that starts listening makes the
+    firewall ask the user, refuse its visitors meanwhile, and keep refusing
+    them if the question is closed. So the service opens it first
+    (`captun_platform::listen_firewall`: one rule, group "Captun web version",
+    for that program file beside the service, TCP on that port, from
+    `LocalSubnet` only; the program's path reaches PowerShell in an
+    environment variable, never in the script), says so as
+    `ServiceStatus::web_access`, and the app starts the web version once it
+    reads "open" for its port. The rule goes when the setting is turned
+    off, when the port changes, when the service stops, and as a leftover
+    when it starts. A rule that could not be made is tried again every 30 s;
+    the web version is started all the same and the card says other
+    devices may be kept out. Elsewhere the firewall is not Captun's: Linux
+    firewalls are the user's to open, macOS asks about the program itself.
+  - **Devices on the networks Captun shares** are a separate question
+    (`web.devices`, off by default): they are kept off this computer, the
+    web version included, unless that is on. Then the device rules let TCP
+    to that one port through at this computer's address on their network,
+    and nothing else (see "What devices can reach"). In a browser the same
+    switch is the "Captun in a browser" card, which also sets `web.port`
+    to the page's own port, so a server needs no second place to say it.
 - **On a Linux computer without a desktop** the `captun-server` package
   (`packaging/linux/build-server.sh`: `.deb` and `.rpm`, x86-64 and ARM64,
   no window libraries) installs two systemd units. `captun.service` runs the
@@ -970,6 +1133,107 @@ browser, and the window buttons are not drawn.
   faces the devices and the router alike, so the device rules hold back the
   devices' own addresses on it rather than everything arriving there
   (`ReachConfig::also_way_out`): otherwise no one could reach the page.
+
+## The proxy server
+
+`proxy.enabled` (the **Proxy** page) lets a device or a single program go
+online through Captun without joining a network it shares: it names this
+computer as its proxy. The service listens on one port (`proxy.port`, 7374)
+for both kinds, SOCKS5 and HTTP, told apart by the first byte of a
+connection; `captun-engine`'s proxy inbound (`inbound.rs`), which reverse
+tethering already used for one phone, serves it with each connection
+attributed to the address it comes from (`InboundClient::Peer`).
+
+- **Who it answers.** It listens on every network of this computer, or on
+  this computer alone (`proxy.other_devices`, on by default; then the
+  address is 127.0.0.1). It closes, unread, a connection from any address
+  that is not a private one, whatever the firewall lets through. On Windows
+  the service opens the firewall for itself first (the same
+  `listen_firewall` as for the web version: its own program file, TCP on
+  that port, from `LocalSubnet` only, group "Captun proxy server") and only
+  then listens, so the system never asks about it; the rule goes when the
+  setting is turned off, when the port changes, when the service stops, and
+  as a leftover when it starts (`crate::door`, one `FirewallDoor` each for
+  the web version and the proxy server). A port another program holds is
+  said in plain words in `ServiceStatus::proxy` and tried again every 10 s.
+  When anything it listens with changes (port, who may use it, kinds, name
+  or password) it is started anew, which ends the connections let in before.
+- **A name and password** are optional (`proxy.username`, `proxy.password`:
+  RFC 1929 for SOCKS5, `Basic` for HTTP; compared in constant time). Both
+  travel in the clear, as those protocols have it, so they keep neighbours
+  out rather than keep a secret on a network others watch. Five wrong tries
+  from an address (an IPv6 /64 counts as one) with less than a minute
+  between them and it is not answered for a minute; more guessers than can
+  be remembered wait rather than go uncounted. A request with no sign-in at
+  all is a browser's first and is not counted. Android's own Wi-Fi proxy
+  setting has no place for a name and password, which the page says.
+- **Limits.** 2048 connections at once, 512 from one address, 30 s to say
+  where a connection wants to go, a request head of 64 KB at most. A
+  connection that is refused or cannot be carried is closed; stopping the
+  inbound ends every connection it carries.
+- **Whose a connection is** (`crate::proxy`, `Hub::proxy_identify`). A
+  device on one of this computer's networks is told by its hardware address
+  from the system's neighbor table, so it is the same device in the device
+  list whichever way it comes: one that is blocked stays blocked, one with
+  an outbound of its own goes out through it. An address the table does not
+  have yet is looked for in it for up to 0.7 s more (a device that just
+  connected is in the next reading); only then does the address stand for a
+  device of its own, with a made-up, locally administered hardware address
+  that is the same every time (an address across a router, where no
+  hardware address shows). Programs on this computer are one device,
+  "This computer". An address nobody was told for is refused.
+- **Names.** Most proxy clients ask for a name, where a device on a shared
+  network would look the name up and ask for the address. The inbound hands
+  every request to a resolver before the flow is decided
+  (`captun_engine::Resolve`), and the service looks the name up exactly as
+  that device's own lookups are answered (`DnsHandler::addresses`:
+  blocklist, overrides, the device's rules, the cache, its DNS server
+  through its outbound, the lookup log), with a resolver of its own that
+  runs whether or not a network is shared (with Captun's DNS turned off:
+  plain lookups, no blocking, as for devices whose traffic Captun carries).
+  The flow is then decided by the address, like any device's: rules by
+  address range apply, and a name that leads to this computer, another
+  device or the home network is held to "what devices can reach" as the
+  address itself is. One of Captun's own devices (on a network it shares)
+  is reached from a proxy client, or from a phone on USB, only as devices
+  reach each other (`network.isolate_clients`), never because the home
+  network may be reached: that would let the home network into them. The
+  name is remembered for the device, so rules about
+  names go by it when the connection names none itself. A blocked name is
+  told to the client at once (SOCKS5 "not allowed", HTTP 403), one that
+  cannot be found as such (SOCKS5 "host unreachable", HTTP 502);
+  "localhost" is refused without asking anyone. The USB phone proxy uses
+  the same resolver, with the phone as the device. While "make devices use
+  Captun's DNS" (`dns.enforce`) is on, a connection through the proxy to
+  any DNS server (TCP port 53) is answered by Captun's DNS as that device,
+  as a hotspot device's query to any DNS server is.
+- **Deciding and carrying** is the call the routing engine makes
+  (`engine_glue::forward_for`, after `refused_locally`): admission, rules,
+  time windows, the device's outbound and its backup, speed limits, pause,
+  allowance, the Capture page, usage. A client is told "connected" before
+  the flow is decided, because the rules may go by the name it says next
+  (TLS's SNI), which it only says once it believes it is connected; a flow
+  the rules then refuse is closed. Open flows end at a reset of their
+  device and at a recheck that no longer lets them through, as the
+  engine's do.
+- **HTTP.** `CONNECT` becomes a tunnel. A plain request (`GET http://…`)
+  is sent on as the website expects it: the path alone in its first line,
+  `Host` set from the link (never the client's own header), what was meant
+  for the proxy left out (`Proxy-Authorization`, `Proxy-Connection`), and
+  `Connection: close`, so the next request, which may be for another
+  website, comes on a connection of its own. A header line carried on from
+  the line before is refused, since it could bring back what was left out.
+  Opened like a website, the port answers that it is a proxy and how to use
+  it. SOCKS5 carries `CONNECT` only: no UDP, which the page says.
+- **The device list.** A device that opened a connection in the last two
+  minutes, or has one open, is listed as online with the addresses it comes
+  from (`Hub::proxy_clients`, merged into the monitor's snapshot after the
+  hotspot's stations and the cable network's leases, so a device that is on
+  both keeps its place); `ClientView::via_proxy` marks it, and the top bar
+  counts the proxy server as sharing. The hotspot's device limit does not
+  count them.
+- **Other systems.** On Linux the firewall is the user's to open (the page
+  says so); nothing else differs.
 
 ## VPN links (Xray sidecar)
 
@@ -1437,6 +1701,9 @@ review of the key path and the terminator.
    and the platform pieces exist — admin prompt, `/var/run` paths, Internet
    Sharing observer, pf-based cable sharing — but nothing has run on a Mac
    yet), then Android (root).
+9. **Proxy server (done):** see [The proxy server](#the-proxy-server). Still
+   to do: SOCKS5's UDP, and trying it with real phones and apps on a real
+   network (so far it is tested end to end on one computer).
 
 ## Development
 

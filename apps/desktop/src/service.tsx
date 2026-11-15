@@ -3,6 +3,7 @@ import { api, errorMessage } from "./api";
 import { useToast } from "./components/Toast";
 import { useConnectionEvent, useInterval, useIpcEvent } from "./hooks";
 import type {
+  CapturedFlow,
   ClientProfile,
   ClientView,
   Config,
@@ -121,6 +122,9 @@ export function ServiceProvider({ children }: { children: ReactNode }) {
       case "lists":
         // So do the online lists (ListsProvider).
         break;
+      case "capture":
+        // And the recorded connections (CaptureProvider).
+        break;
     }
   });
 
@@ -181,7 +185,9 @@ export function ServiceProvider({ children }: { children: ReactNode }) {
         <ClientsContext.Provider value={clients}>
           <TrafficProvider connected={connected}>
             <DnsLogProvider>
-              <ListsProvider>{children}</ListsProvider>
+              <CaptureProvider connected={connected}>
+                <ListsProvider>{children}</ListsProvider>
+              </CaptureProvider>
             </DnsLogProvider>
           </TrafficProvider>
         </ClientsContext.Provider>
@@ -319,6 +325,121 @@ function DnsLogProvider({ children }: { children: ReactNode }) {
 export function useDnsLog(): DnsLogValue {
   const ctx = useContext(DnsLogContext);
   if (!ctx) throw new Error("useDnsLog must be used inside <ServiceProvider>");
+  return ctx;
+}
+
+// ---- Recorded connections --------------------------------------------------
+
+/** The most recorded connections the app keeps: as many as the service does. */
+export const CAPTURE_LIMIT = 5000;
+
+interface CaptureValue {
+  /** Oldest first; ids rise. */
+  flows: CapturedFlow[];
+  /** Connections that never reached the app because too many came at once, since the record started. */
+  dropped: number;
+  /** Older connections the service has but could not send at first. */
+  older: number;
+  /** Forgets them, here, in the service and in every other window. */
+  clear: () => Promise<void>;
+}
+
+interface CaptureState {
+  /** The service's record these come from (`CaptureBatch.run`). */
+  run: number | null;
+  flows: CapturedFlow[];
+  dropped: number;
+  older: number;
+}
+
+const NO_CAPTURE: CaptureState = { run: null, flows: [], dropped: 0, older: 0 };
+const CaptureContext = createContext<CaptureValue | null>(null);
+
+/**
+ * `flows` (oldest first, ids rising) with `incoming` put in: one already there
+ * is replaced, a new one goes in its place by id, and only the newest
+ * CAPTURE_LIMIT stay. With `keepOld`, those already there win: a whole record
+ * asked for while batches came in may be older than they are.
+ */
+export function mergeFlows(flows: CapturedFlow[], incoming: CapturedFlow[], keepOld = false): CapturedFlow[] {
+  if (incoming.length === 0) return flows;
+  const sorted = incoming.every((f, i) => i === 0 || incoming[i - 1]!.id < f.id) ? incoming : [...incoming].sort((a, b) => a.id - b.id);
+  const out: CapturedFlow[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < flows.length || j < sorted.length) {
+    const have = flows[i];
+    const got = sorted[j];
+    if (got === undefined || (have !== undefined && have.id < got.id)) {
+      out.push(have!);
+      i += 1;
+    } else if (have === undefined || got.id < have.id) {
+      out.push(got);
+      j += 1;
+    } else {
+      out.push(keepOld ? have : got);
+      i += 1;
+      j += 1;
+    }
+  }
+  return out.length > CAPTURE_LIMIT ? out.slice(out.length - CAPTURE_LIMIT) : out;
+}
+
+/**
+ * The recorded devices' connections, kept apart from the rest of the
+ * service's state: batches come a few times a second, and only the Capture
+ * page needs to redraw for them. The whole record is asked for whenever the
+ * service is reached, so what came while the app was away shows too.
+ */
+function CaptureProvider({ connected, children }: { connected: boolean; children: ReactNode }) {
+  const [state, setState] = useState<CaptureState>(NO_CAPTURE);
+
+  useIpcEvent((event) => {
+    if (event.kind !== "capture") return;
+    const batch = event.data;
+    setState((now) => {
+      // Another record (the service started again, or someone cleared it): what came before is gone.
+      if (now.run !== batch.run) return { run: batch.run, flows: mergeFlows([], batch.flows), dropped: batch.dropped, older: 0 };
+      if (batch.flows.length === 0 && batch.dropped === 0) return now;
+      return { ...now, flows: mergeFlows(now.flows, batch.flows), dropped: now.dropped + batch.dropped };
+    });
+  });
+
+  useEffect(() => {
+    if (!connected) return;
+    let live = true;
+    api.getCapture().then(
+      (all) => {
+        if (!live) return;
+        setState((now) =>
+          now.run === all.run
+            ? { ...now, flows: mergeFlows(now.flows, all.flows, true), older: all.dropped }
+            : { run: all.run, flows: mergeFlows([], all.flows), dropped: 0, older: all.dropped },
+        );
+      },
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [connected]);
+
+  const clear = useCallback(async () => {
+    await api.clearCapture();
+    setState((now) => ({ ...now, flows: [], dropped: 0, older: 0 }));
+  }, []);
+  const value = useMemo<CaptureValue>(
+    () => ({ flows: state.flows, dropped: state.dropped, older: state.older, clear }),
+    [state, clear],
+  );
+
+  return <CaptureContext.Provider value={value}>{children}</CaptureContext.Provider>;
+}
+
+/** The recorded connections; only the Capture page reads them, so nothing else redraws for them. */
+export function useCapture(): CaptureValue {
+  const ctx = useContext(CaptureContext);
+  if (!ctx) throw new Error("useCapture must be used inside <ServiceProvider>");
   return ctx;
 }
 

@@ -19,7 +19,7 @@ use std::{fmt, net::IpAddr, sync::Arc};
 use captun_core::MacAddr;
 use captun_outbound::Outbound;
 
-pub use handler::{Admitted, DnsHandler};
+pub use handler::{Addresses, Admitted, DnsHandler};
 pub use server::{DnsServerHandle, serve};
 pub use settings::DnsSettings;
 pub use upstream::Upstream;

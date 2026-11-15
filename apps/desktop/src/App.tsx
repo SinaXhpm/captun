@@ -5,9 +5,11 @@ import {
   Globe,
   House,
   ListOrdered,
+  Radar,
   Route,
   Settings as SettingsIcon,
   Users,
+  Waypoints,
   type LucideProps,
 } from "lucide-react";
 import { Alerts } from "./alerts";
@@ -18,10 +20,12 @@ import { NavContext, type PageId } from "./nav";
 import { isWaiting } from "./configUtils";
 import { useClients, useServiceCore, useServiceStatus } from "./service";
 import { PLATFORM } from "./system";
+import { Capture } from "./pages/Capture";
 import { Clients } from "./pages/Clients";
 import { Dns } from "./pages/Dns";
 import { Egresses } from "./pages/Egresses";
 import { Home } from "./pages/Home";
+import { Proxy } from "./pages/Proxy";
 import { Rules } from "./pages/Rules";
 import { Usage } from "./pages/Usage";
 import { Settings } from "./pages/Settings";
@@ -39,6 +43,8 @@ const MAIN: Page[] = [
   { id: "clients", label: "Devices", icon: Users, view: Clients },
   { id: "usage", label: "Usage", icon: BarChart3, view: Usage },
   { id: "egresses", label: "Outbound", icon: Route, view: Egresses },
+  { id: "proxy", label: "Proxy", icon: Waypoints, view: Proxy },
+  { id: "capture", label: "Capture", icon: Radar, view: Capture },
 ];
 
 /** Under "More": set up once, visited rarely. */
@@ -134,7 +140,11 @@ export function App() {
   // line change often: the page then redraws only for what it reads itself
   // (a page that never shows the status skips its polls, see service.tsx).
   const view = useMemo(() => <View />, [View]);
-  const sharing = status?.hotspot.state === "running" || !!status?.tether.reverse || (status?.access_network.running ?? false);
+  const sharing =
+    status?.hotspot.state === "running" ||
+    !!status?.tether.reverse ||
+    (status?.access_network.running ?? false) ||
+    status?.proxy?.state === "running";
   const online = clients.filter((c) => c.online).length;
 
   return (
@@ -183,8 +193,9 @@ export function App() {
         <div className="main-area">
           {/* Floats over the top of the page: it never pushes the page down. */}
           <ConnectionBanner />
-          {/* Home is made to fit the window and never scrolls; other pages do. */}
-          <main className={page === "home" ? "main main-home" : "main"}>
+          {/* Home is made to fit the window and never scrolls; Capture fits it and
+              scrolls its own list; other pages scroll. */}
+          <main className={page === "home" ? "main main-home" : page === "capture" ? "main main-fit" : "main"}>
             {/* The top bar shows where you are; the heading is for screen readers. */}
             <h1 className="visually-hidden">{current?.label}</h1>
             {view}

@@ -1,7 +1,18 @@
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    io,
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use captun_core::{EgressId, MacAddr, TargetAddr, config::Protocol};
 use captun_outbound::Outbound;
+use captun_sniff::Detected;
+
+use crate::meter::Direction;
 
 /// A flow the engine is about to set up, as seen before it is dialed.
 #[derive(Clone, Debug)]
@@ -54,6 +65,60 @@ impl std::fmt::Debug for FlowAction {
                 .finish(),
         }
     }
+}
+
+/// What a recorded flow opened with, as the engine read it before deciding
+/// it: the first bytes the device sent (no more than a name is looked for
+/// in), and what they were recognised as. Empty for UDP, and for a flow
+/// whose device said nothing first.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Opening<'a> {
+    pub bytes: &'a [u8],
+    pub detected: Option<&'a Detected>,
+}
+
+/// What a recorded flow has carried so far. The engine counts its bytes
+/// here as they move; the recorder may read them at any time.
+#[derive(Debug, Default)]
+pub struct FlowBytes {
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+impl FlowBytes {
+    /// Bytes the device sent (its upload).
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// Bytes the device received (its download).
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+
+    /// Counts `bytes` more gone `direction`.
+    pub fn add(&self, direction: Direction, bytes: u64) {
+        let count = match direction {
+            Direction::Up => &self.sent,
+            Direction::Down => &self.received,
+        };
+        count.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Told by the engine how a recorded flow goes after it was decided (see
+/// [`Dispatcher::record`]). Called on the flow's own task: it must not
+/// block.
+pub trait FlowRecord: Send + Sync {
+    /// The flow's outbound answered after `dialed`: from now on the flow
+    /// is relayed, and its bytes are counted in `bytes`.
+    fn relaying(&self, dialed: Duration, bytes: Arc<FlowBytes>);
+
+    /// The flow is over: `None` when it ended the ordinary way (both
+    /// sides closed), else how it failed, an outbound that could not be
+    /// reached included. A flow whose task the engine stops gets an error
+    /// of kind `Interrupted`.
+    fn ended(&self, error: Option<&io::Error>);
 }
 
 /// Whose budget of connections and flows a source address draws on. The
@@ -120,5 +185,29 @@ pub trait Dispatcher: Send + Sync + 'static {
     /// own.
     fn source_key(&self, ip: IpAddr) -> SourceKey {
         SourceKey::Address(ip)
+    }
+
+    /// Whether the flows of the device at `client_ip` are recorded. Asked
+    /// of every new flow before it is decided, so a recorded device's TCP
+    /// flows are read for the name they ask for even when no rule needs
+    /// one (which may delay a protocol whose server speaks first by up to
+    /// half a second). Must answer from memory. By default none is.
+    fn records(&self, _client_ip: IpAddr) -> bool {
+        false
+    }
+
+    /// Takes note of a flow [`records`](Self::records) said yes to, as it
+    /// was decided: `action` for the `device` that
+    /// [`dispatch_device`](Self::dispatch_device) named. Returns what the
+    /// engine tells how the flow goes on, for a flow it relays; a refused
+    /// flow ends here. Must not block. By default nothing is noted.
+    fn record(
+        &self,
+        _request: &FlowRequest<'_>,
+        _opening: Opening<'_>,
+        _action: &FlowAction,
+        _device: Option<MacAddr>,
+    ) -> Option<Box<dyn FlowRecord>> {
+        None
     }
 }

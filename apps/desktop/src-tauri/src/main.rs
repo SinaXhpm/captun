@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod about;
+mod boot;
 mod commands;
 mod error;
 mod export;
@@ -13,6 +14,7 @@ mod launch;
 mod paths;
 mod settings;
 mod state;
+mod web;
 #[cfg(windows)]
 mod window_icon;
 
@@ -30,6 +32,12 @@ fn main() {
                 window_icon::apply(hwnd.0);
             }
             state::spawn_connection_loop(app.app_handle().clone());
+            // "Manage from other devices": the web version beside this app,
+            // run for as long as the settings ask for it.
+            let files = web::Files::find(app.path().resource_dir().ok());
+            let web = web::WebVersion::new(files, &app.state::<state::AppState>());
+            app.manage(web);
+            web::spawn_supervisor(app.app_handle().clone());
             Ok(())
         })
         .on_window_event(|_window, _event| {
@@ -71,8 +79,15 @@ fn main() {
             commands::get_usage,
             commands::reset_quota,
             commands::add_quota,
+            commands::get_capture,
+            commands::clear_capture,
+            commands::capture_pcap,
             export::save_export,
             export::show_export,
+            web::web_access,
+            web::set_web_password,
+            boot::boot_service,
+            boot::set_boot_service,
         ])
         .run(tauri::generate_context!());
 

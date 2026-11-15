@@ -13,7 +13,7 @@ use std::{
 
 use captun_core::{TargetAddr, config::Protocol};
 use captun_outbound::{Outbound, PrefixedStream, UdpSession};
-use captun_sniff::{MAX_SNIFF_BYTES, Sniff, sniff};
+use captun_sniff::{Detected, MAX_SNIFF_BYTES, Sniff, sniff};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     time::timeout,
@@ -22,7 +22,7 @@ use tracing::{debug, info};
 
 use crate::{
     control::FlowWatch,
-    dispatch::{Dispatcher, FlowAction, FlowRequest, Forward},
+    dispatch::{Dispatcher, FlowAction, FlowBytes, FlowRecord, FlowRequest, Forward, Opening},
     meter::{Direction, FlowMeter, SharedBucket, TrafficMeter},
     relay::{relay_stream, within_limit},
     udp::DNS_PORT,
@@ -110,6 +110,10 @@ static DESCRIBED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// Proxy connections: refusing one closes it.
 impl ClientSide for tokio::net::TcpStream {}
 
+/// A proxy connection that sent something for its destination along with
+/// its request to the proxy, which goes out first.
+impl ClientSide for PrefixedStream<tokio::net::TcpStream> {}
+
 #[cfg(test)]
 impl ClientSide for tokio::io::DuplexStream {}
 
@@ -145,8 +149,38 @@ fn dial_error(outbound: &dyn Outbound, source: io::Error) -> io::Error {
 }
 
 /// Whether a flow ended because its outbound could not be reached.
-pub(crate) fn is_dial_error(error: &io::Error) -> bool {
+pub fn is_dial_error(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|inner| inner.is::<DialError>())
+}
+
+/// A recorded flow's recorder, told how the flow goes; nothing for a flow
+/// that is not recorded. Dropped before it was told how the flow ended (its
+/// task stopped with the engine), it says the flow was stopped.
+struct Recording(Option<Box<dyn FlowRecord>>);
+
+impl Recording {
+    /// Tells the recorder the flow is relayed from now on; where its bytes
+    /// are to be counted, when it is recorded.
+    fn relaying(&self, dialed: Duration) -> Option<Arc<FlowBytes>> {
+        let record = self.0.as_ref()?;
+        let bytes = Arc::new(FlowBytes::default());
+        record.relaying(dialed, bytes.clone());
+        Some(bytes)
+    }
+
+    fn end(mut self, result: &io::Result<()>) {
+        if let Some(record) = self.0.take() {
+            record.ended(result.as_ref().err());
+        }
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if let Some(record) = self.0.take() {
+            record.ended(Some(&io::Error::new(io::ErrorKind::Interrupted, "stopped with the service")));
+        }
+    }
 }
 
 /// Handles one accepted TCP flow end to end. `watch`, taken when the flow
@@ -159,70 +193,80 @@ pub(crate) async fn serve_tcp<C: ClientSide>(
     meter: Arc<TrafficMeter>,
     mut watch: FlowWatch,
 ) -> io::Result<()> {
-    // Learn the destination name first, but only when a rule could use it.
-    let (prefix, domain) =
-        if dispatcher.needs_domain() { watch.until_reset(peek_domain(&mut client)).await? } else { (Vec::new(), None) };
-
-    let request = FlowRequest {
-        client_ip,
-        protocol: Protocol::Tcp,
-        destination: &destination,
-        domain: domain.as_deref(),
+    // Learn the destination name first, but only when a rule could use it or
+    // the device's flows are recorded.
+    let recorded = dispatcher.records(client_ip);
+    let (prefix, detected) = if recorded || dispatcher.needs_domain() {
+        watch.until_reset(peek_opening(&mut client)).await?
+    } else {
+        (Vec::new(), None)
     };
+    let domain = detected.as_ref().and_then(Detected::host);
+
+    let request = FlowRequest { client_ip, protocol: Protocol::Tcp, destination: &destination, domain };
     let (action, device) = dispatcher.dispatch_device(&request);
-    // Whatever the decision, a reset of the device ends the flow from now on.
-    // One while the flow was being decided may have come after the decision:
-    // the flow ends, unrefused, and the device's next try is decided again.
-    watch.set_device(device)?;
-    let Forward { client: mac, outbound, down_kbps, up_kbps } = match action {
-        FlowAction::Forward(forward) => forward,
-        refused => {
-            debug!(%client_ip, %destination, domain = domain.as_deref(), "tcp flow refused by policy ({refused:?})");
-            client.refuse(refusal(&refused));
-            return Ok(());
-        }
-    };
-    let allowed = || dispatcher.still_allowed(&request, device, outbound.id());
-
-    let started = std::time::Instant::now();
-    let described = client.described();
-    let dial = async { outbound.connect_tcp(&destination).await.map_err(|e| dial_error(outbound.as_ref(), e)) };
-    let upstream = watch.guard(dial, &allowed).await?;
-    let dialed = started.elapsed();
-    let flow = FlowMeter::new(meter.counters(mac));
-    let (down, up) = (meter.bucket(mac, Direction::Down, down_kbps), meter.bucket(mac, Direction::Up, up_kbps));
-    let relay = relay_stream(PrefixedStream::new(prefix, client), upstream, down, up, flow);
-    let result = watch.guard(relay, &allowed).await;
-    if described && DESCRIBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100 {
-        let how = match &result {
-            Ok(()) => "both sides closed".to_owned(),
-            Err(e) => e.to_string(),
+    let opening = Opening { bytes: &prefix, detected: detected.as_ref() };
+    let recording = Recording(if recorded { dispatcher.record(&request, opening, &action, device) } else { None });
+    let result = async {
+        // Whatever the decision, a reset of the device ends the flow from now
+        // on. One while the flow was being decided may have come after the
+        // decision: the flow ends, unrefused, and the device's next try is
+        // decided again.
+        watch.set_device(device)?;
+        let Forward { client: mac, outbound, down_kbps, up_kbps } = match action {
+            FlowAction::Forward(forward) => forward,
+            refused => {
+                debug!(%client_ip, %destination, domain, "tcp flow refused by policy ({refused:?})");
+                client.refuse(refusal(&refused));
+                return Ok(());
+            }
         };
-        info!(
-            %client_ip,
-            %destination,
-            dial_ms = dialed.as_millis(),
-            "tcp flow through \"{}\" ended after {} ms: {how}",
-            outbound.id(),
-            started.elapsed().as_millis()
-        );
+        let allowed = || dispatcher.still_allowed(&request, device, outbound.id());
+
+        let started = std::time::Instant::now();
+        let described = client.described();
+        let dial = async { outbound.connect_tcp(&destination).await.map_err(|e| dial_error(outbound.as_ref(), e)) };
+        let upstream = watch.guard(dial, &allowed).await?;
+        let dialed = started.elapsed();
+        let flow = FlowMeter::new(meter.counters(mac)).with_own(recording.relaying(dialed));
+        let (down, up) = (meter.bucket(mac, Direction::Down, down_kbps), meter.bucket(mac, Direction::Up, up_kbps));
+        let relay = relay_stream(PrefixedStream::new(prefix, client), upstream, down, up, flow);
+        let result = watch.guard(relay, &allowed).await;
+        if described && DESCRIBED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 100 {
+            let how = match &result {
+                Ok(()) => "both sides closed".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            info!(
+                %client_ip,
+                %destination,
+                dial_ms = dialed.as_millis(),
+                "tcp flow through \"{}\" ended after {} ms: {how}",
+                outbound.id(),
+                started.elapsed().as_millis()
+            );
+        }
+        result
     }
+    .await;
+    recording.end(&result);
     result
 }
 
 /// Reads the opening bytes of a client stream far enough to recognise a TLS
 /// ClientHello or HTTP request, and returns those bytes, to be replayed, with
-/// the name found. On timeout or a non-matching protocol, the name is `None`.
-async fn peek_domain<C>(client: &mut C) -> (Vec<u8>, Option<String>)
+/// what they were recognised as. On timeout or a non-matching protocol, that
+/// is `None`.
+async fn peek_opening<C>(client: &mut C) -> (Vec<u8>, Option<Detected>)
 where
     C: AsyncRead + Unpin,
 {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
-    let domain = timeout(SNIFF_TIMEOUT, async {
+    let detected = timeout(SNIFF_TIMEOUT, async {
         loop {
             match sniff(&buf) {
-                Sniff::Found(detected) => return detected.host().map(str::to_owned),
+                Sniff::Found(detected) => return Some(detected),
                 Sniff::NoMatch => return None,
                 Sniff::NeedMore if buf.len() >= MAX_SNIFF_BYTES => return None,
                 Sniff::NeedMore => {}
@@ -239,7 +283,7 @@ where
     .await
     .unwrap_or(None);
 
-    (buf, domain)
+    (buf, detected)
 }
 
 /// Handles one accepted UDP flow (a single client/destination pair). The
@@ -254,50 +298,62 @@ pub(crate) async fn serve_udp<C: ClientSide>(
     mut watch: FlowWatch,
     relays: Arc<UdpRelays>,
 ) -> io::Result<()> {
+    let recorded = dispatcher.records(client_ip);
     let request = FlowRequest { client_ip, protocol: Protocol::Udp, destination: &destination, domain: None };
     let (action, device) = dispatcher.dispatch_device(&request);
-    // As for TCP: the device's next datagram is decided again.
-    watch.set_device(device)?;
-    let Forward { client: mac, outbound, down_kbps, up_kbps } = match action {
-        FlowAction::Forward(forward) => forward,
-        refused => {
-            debug!(%client_ip, %destination, "udp flow refused by policy ({refused:?})");
-            client.refuse(refusal(&refused));
-            // For a while the flow refuses its later datagrams the same way,
-            // without asking the policy for each one. Then it ends and gives
-            // its slot back, even if the device keeps sending. A reset of its
-            // device or a recheck of the rules ends it at once, so its next
-            // datagram is decided again.
-            let held = watch.until_recheck(timeout(FAILED_UDP_HOLD, until_quiet(&mut client))).await;
-            return held.and_then(Result::ok).unwrap_or(Ok(()));
-        }
-    };
-    let allowed = || dispatcher.still_allowed(&request, device, outbound.id());
-
-    // A flow has one destination: the outbound opens only what reaching it takes.
-    let session = match watch.guard(async { Ok(outbound.udp_session_to(&destination).await) }, &allowed).await? {
-        Ok(session) => session,
-        Err(e) => {
-            // Say no at once (ICMP "port unreachable") instead of leaving the
-            // device waiting: browsers then fall back from QUIC to TCP. For a
-            // while the flow refuses its later datagrams the same way, rather
-            // than trying the outbound again for each one; a reset or a
-            // recheck ends that at once, as for a refused flow.
-            client.refuse(Refusal::Reset);
-            let _ = watch.until_recheck(timeout(FAILED_UDP_HOLD, until_quiet(&mut client))).await;
-            // An outbound that carries only TCP is not failing; it says so
-            // once in the log itself.
-            if e.kind() == io::ErrorKind::Unsupported {
-                debug!(%client_ip, %destination, "udp flow refused: {e}");
-                return Ok(());
+    let recording =
+        Recording(if recorded { dispatcher.record(&request, Opening::default(), &action, device) } else { None });
+    let mut carries_no_udp = false;
+    let result = async {
+        // As for TCP: the device's next datagram is decided again.
+        watch.set_device(device)?;
+        let Forward { client: mac, outbound, down_kbps, up_kbps } = match action {
+            FlowAction::Forward(forward) => forward,
+            refused => {
+                debug!(%client_ip, %destination, "udp flow refused by policy ({refused:?})");
+                client.refuse(refusal(&refused));
+                // For a while the flow refuses its later datagrams the same
+                // way, without asking the policy for each one. Then it ends
+                // and gives its slot back, even if the device keeps sending.
+                // A reset of its device or a recheck of the rules ends it at
+                // once, so its next datagram is decided again.
+                let held = watch.until_recheck(timeout(FAILED_UDP_HOLD, until_quiet(&mut client))).await;
+                return held.and_then(Result::ok).unwrap_or(Ok(()));
             }
-            return Err(dial_error(outbound.as_ref(), e));
-        }
-    };
-    let flow = FlowMeter::new(meter.counters(mac));
-    let (down, up) = (meter.bucket(mac, Direction::Down, down_kbps), meter.bucket(mac, Direction::Up, up_kbps));
-    let limits = Limits { down, up, relays: &relays };
-    watch.guard(relay_datagrams(client, session, &destination, limits, flow), &allowed).await
+        };
+        let allowed = || dispatcher.still_allowed(&request, device, outbound.id());
+
+        // A flow has one destination: the outbound opens only what reaching it takes.
+        let started = std::time::Instant::now();
+        let session = match watch.guard(async { Ok(outbound.udp_session_to(&destination).await) }, &allowed).await? {
+            Ok(session) => session,
+            Err(e) => {
+                // Say no at once (ICMP "port unreachable") instead of leaving
+                // the device waiting: browsers then fall back from QUIC to
+                // TCP. For a while the flow refuses its later datagrams the
+                // same way, rather than trying the outbound again for each
+                // one; a reset or a recheck ends that at once, as for a
+                // refused flow.
+                client.refuse(Refusal::Reset);
+                let _ = watch.until_recheck(timeout(FAILED_UDP_HOLD, until_quiet(&mut client))).await;
+                // An outbound that carries only TCP is not failing; it says
+                // so once in the log itself. A recorder is told why.
+                if e.kind() == io::ErrorKind::Unsupported {
+                    debug!(%client_ip, %destination, "udp flow refused: {e}");
+                    carries_no_udp = true;
+                    return Err(e);
+                }
+                return Err(dial_error(outbound.as_ref(), e));
+            }
+        };
+        let flow = FlowMeter::new(meter.counters(mac)).with_own(recording.relaying(started.elapsed()));
+        let (down, up) = (meter.bucket(mac, Direction::Down, down_kbps), meter.bucket(mac, Direction::Up, up_kbps));
+        let limits = Limits { down, up, relays: &relays };
+        watch.guard(relay_datagrams(client, session, &destination, limits, flow), &allowed).await
+    }
+    .await;
+    recording.end(&result);
+    if carries_no_udp { Ok(()) } else { result }
 }
 
 /// Reads a refused flow until it goes quiet; its datagrams are refused as
@@ -580,6 +636,119 @@ mod tests {
         let dst = TargetAddr::Ip("203.0.113.1:9".parse().unwrap());
         serve_tcp(client_inner, "10.0.0.5".parse().unwrap(), dst, dispatcher, meter, watch()).await.unwrap();
         drop(client_outer);
+    }
+
+    /// Records every flow, and what it is told of each.
+    struct Recorder {
+        action: FlowAction,
+        told: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Dispatcher for Recorder {
+        fn needs_domain(&self) -> bool {
+            false
+        }
+
+        fn dispatch(&self, _request: &FlowRequest<'_>) -> FlowAction {
+            self.action.clone()
+        }
+
+        fn records(&self, _client_ip: IpAddr) -> bool {
+            true
+        }
+
+        fn record(
+            &self,
+            request: &FlowRequest<'_>,
+            opening: Opening<'_>,
+            action: &FlowAction,
+            _device: Option<captun_core::MacAddr>,
+        ) -> Option<Box<dyn FlowRecord>> {
+            let path = match opening.detected {
+                Some(Detected::Http(head)) => head.path.as_str(),
+                _ => "-",
+            };
+            self.told.lock().unwrap().push(format!(
+                "{:?} {} {path} {} bytes",
+                action,
+                request.domain.unwrap_or("-"),
+                opening.bytes.len()
+            ));
+            matches!(action, FlowAction::Forward(_)).then(|| Box::new(Told(self.told.clone())) as Box<dyn FlowRecord>)
+        }
+    }
+
+    struct Told(Arc<Mutex<Vec<String>>>);
+
+    impl FlowRecord for Told {
+        fn relaying(&self, _dialed: Duration, bytes: Arc<FlowBytes>) {
+            self.0.lock().unwrap().push(format!("relaying, {} sent so far", bytes.sent()));
+            // Read again once the flow is over.
+            let told = self.0.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                told.lock().unwrap().push(format!("carried {} and {}", bytes.sent(), bytes.received()));
+            });
+        }
+
+        fn ended(&self, error: Option<&io::Error>) {
+            self.0.lock().unwrap().push(format!("ended: {}", error.map_or("closed".to_owned(), ToString::to_string)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_flow_is_read_first_and_told_how_it_goes() {
+        let echo = TargetAddr::Ip(tcp_echo().await);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let forward = FlowAction::Forward(Forward { client: None, outbound: direct(), down_kbps: None, up_kbps: None });
+        let dispatcher = Arc::new(Recorder { action: forward, told: told.clone() });
+        let (client_outer, client_inner) = duplex(8192);
+        let served = tokio::spawn(serve_tcp(
+            client_inner,
+            "10.0.0.5".parse().unwrap(),
+            echo,
+            dispatcher,
+            Arc::new(TrafficMeter::new()),
+            watch(),
+        ));
+        // No rule needs a name, yet a recorded device's opening is read.
+        let head = b"GET /page?q=1 HTTP/1.1\r\nHost: example.org\r\n\r\n";
+        let (mut r, mut w) = tokio::io::split(client_outer);
+        w.write_all(head).await.unwrap();
+        w.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, head, "what was read first still reaches the destination");
+        served.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told.len(), 4, "{told:?}");
+        assert!(told[0].starts_with("Forward") && told[0].ends_with(&format!("example.org /page?q=1 {} bytes", head.len())), "{told:?}");
+        assert_eq!(told[1], "relaying, 0 sent so far");
+        assert_eq!(told[2], "ended: closed");
+        assert_eq!(told[3], format!("carried {} and {}", head.len(), head.len()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_recorded_flow_is_noted_once() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let dispatcher = Arc::new(Recorder { action: FlowAction::Reject, told: told.clone() });
+        let (client_outer, client_inner) = duplex(8192);
+        let dst = TargetAddr::Ip("203.0.113.1:443".parse().unwrap());
+        let served = tokio::spawn(serve_tcp(
+            client_inner,
+            "10.0.0.5".parse().unwrap(),
+            dst,
+            dispatcher,
+            Arc::new(TrafficMeter::new()),
+            watch(),
+        ));
+        let mut client = client_outer;
+        client.write_all(&captun_sniff::test_support::client_hello_record(Some("blocked.example"), &["h2"])).await.unwrap();
+        served.await.unwrap().unwrap();
+        let told = told.lock().unwrap().clone();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with("Reject blocked.example -"), "{told:?}");
     }
 
     #[tokio::test]

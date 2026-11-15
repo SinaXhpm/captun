@@ -8,6 +8,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# The name and password a proxy client sends over HTTP.
+base64.workspace = true
 captun-core.workspace = true
 captun-outbound.workspace = true
 captun-policy.workspace = true

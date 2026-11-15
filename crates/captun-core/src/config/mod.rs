@@ -51,6 +51,10 @@ pub struct Config {
     pub tls_inspection: TlsInspectionConfig,
     #[serde(default)]
     pub portal: PortalConfig,
+    #[serde(default)]
+    pub web: WebConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
     #[serde(default = "default_egresses", rename = "egress")]
     pub egresses: Vec<EgressConfig>,
     #[serde(default, rename = "group", skip_serializing_if = "Vec::is_empty")]
@@ -71,6 +75,8 @@ impl Default for Config {
             dns: DnsConfig::default(),
             tls_inspection: TlsInspectionConfig::default(),
             portal: PortalConfig::default(),
+            web: WebConfig::default(),
+            proxy: ProxyConfig::default(),
             egresses: default_egresses(),
             groups: Vec::new(),
             clients: Vec::new(),
@@ -457,6 +463,12 @@ pub struct ClientProfile {
     pub inspect_tls: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_consent: Option<TlsConsent>,
+    /// The admin records this station's connections (the Capture page):
+    /// where each went, how it was decided, what it carried. Kept in the
+    /// service's memory only. Stations under HTTPS inspection are recorded
+    /// as well.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub capture: bool,
 }
 
 impl ClientProfile {
@@ -473,6 +485,7 @@ impl ClientProfile {
             limit: None,
             inspect_tls: false,
             tls_consent: None,
+            capture: false,
         }
     }
 }
@@ -673,8 +686,112 @@ impl Default for PortalConfig {
     }
 }
 
+/// The port Captun's web version listens on unless told another.
+pub const DEFAULT_WEB_PORT: u16 = 7373;
+
+/// The lowest port the web version may be given: it runs without the
+/// service's rights, and most systems keep the ports below for programs
+/// that have them.
+pub const MIN_WEB_PORT: u16 = 1024;
+
+/// Captun's pages in a browser on other devices: the web version, beside the
+/// native app. Off by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    /// The native app runs the web version for other devices on this
+    /// computer's own networks, and on Windows the firewall lets it in. A
+    /// computer without the app (a server) runs the web version by itself,
+    /// whatever this says.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The port the web version listens on.
+    #[serde(default = "default_web_port")]
+    pub port: u16,
+    /// Devices on the networks Captun shares may open the web version too,
+    /// at this computer's address on their network, while the rest of this
+    /// computer stays as closed to them as `network.block_host` says.
+    #[serde(default)]
+    pub devices: bool,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self { enabled: false, port: DEFAULT_WEB_PORT, devices: false }
+    }
+}
+
+impl WebConfig {
+    /// The port devices on Captun's own networks may reach this computer's
+    /// web version at, when they may.
+    pub fn port_for_devices(&self) -> Option<u16> {
+        self.devices.then_some(self.port)
+    }
+}
+
+fn default_web_port() -> u16 {
+    DEFAULT_WEB_PORT
+}
+
+/// The port Captun's proxy server listens on unless told another.
+pub const DEFAULT_PROXY_PORT: u16 = 7374;
+
+/// The lowest port the proxy server may be given: the ports below belong
+/// to the system's own services.
+pub const MIN_PROXY_PORT: u16 = 1024;
+
+/// The proxy server: devices and programs that name this computer as their
+/// proxy get the internet through Captun without joining a network it
+/// shares, under the rules, outbounds and limits of the devices that do.
+/// Off by default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The port it listens on, for both kinds of proxy.
+    #[serde(default = "default_proxy_port")]
+    pub port: u16,
+    /// Other devices on this computer's networks may use it. Without this,
+    /// only programs on this computer can.
+    #[serde(default = "yes")]
+    pub other_devices: bool,
+    /// It answers as a SOCKS5 proxy.
+    #[serde(default = "yes")]
+    pub socks5: bool,
+    /// It answers as an HTTP proxy.
+    #[serde(default = "yes")]
+    pub http: bool,
+    /// The name to give, along with `password`. Neither: nothing is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<Secret>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self { enabled: false, port: DEFAULT_PROXY_PORT, other_devices: true, socks5: true, http: true, username: None, password: None }
+    }
+}
+
+impl ProxyConfig {
+    /// The name and password it asks for, when it asks.
+    pub fn login(&self) -> Option<(&str, &str)> {
+        Some((self.username.as_deref()?, self.password.as_ref()?.expose()))
+    }
+}
+
+fn default_proxy_port() -> u16 {
+    DEFAULT_PROXY_PORT
+}
+
 fn yes() -> bool {
     true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn one() -> u32 {

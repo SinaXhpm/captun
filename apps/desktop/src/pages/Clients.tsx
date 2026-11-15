@@ -133,7 +133,17 @@ export function Clients() {
                         hotspot full
                       </span>
                     )}
+                    {c.via_proxy && (
+                      <span className="tag" title="It goes online through Captun's proxy server, not on a network Captun shares.">
+                        proxy
+                      </span>
+                    )}
                     {c.inspect_tls && c.tls_consented && <span className="tag tag-warn">HTTPS inspected</span>}
+                    {c.capture && (
+                      <span className="tag tag-accent" title="Its connections show on the Capture page.">
+                        recorded
+                      </span>
+                    )}
                     {paused && (
                       <span className="tag tag-warn" title="No internet until then; it comes back by itself.">
                         paused {untilWords(paused)}
@@ -375,6 +385,7 @@ function ClientEditor({ view, config, onClose }: { view: ClientView; config: Con
   const [speedForm, setSpeedForm] = useState(() => speedToForm(base.limit));
   const [quotaForm, setQuotaForm] = useState(() => quotaToForm(base.quota));
   const [inspect, setInspect] = useState(base.inspect_tls);
+  const [capture, setCapture] = useState(base.capture ?? false);
   const [saving, setSaving] = useState(false);
 
   const groupConfig = config.group?.find((g) => g.id === group);
@@ -400,6 +411,7 @@ function ClientEditor({ view, config, onClose }: { view: ClientView; config: Con
       quota: quota.quota,
       limit: speed.limit,
       inspect_tls: inspect,
+      capture,
     };
     // With the hours changed, the device and its rule are saved together.
     const ok = hoursChanged
@@ -517,6 +529,16 @@ function ClientEditor({ view, config, onClose }: { view: ClientView; config: Con
             ) : (
               <span className="unit">any time</span>
             )}
+          </Row>
+          <Row label="Capture">
+            <input
+              type="checkbox"
+              checked={capture}
+              onChange={(e) => setCapture(e.target.checked)}
+              aria-label="Record its connections"
+              title="Each website and app connection it opens shows on the Capture page as it happens, kept in this computer's memory only."
+            />
+            <span className="unit">record its connections</span>
           </Row>
         </Rows>
 

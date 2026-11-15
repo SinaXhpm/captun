@@ -879,7 +879,15 @@ mod tests {
         let started = Instant::now();
         // 5 devices with 8 queries each.
         let asking = spawn_asking(&upstream, &direct, 0..40, |id| 20 + id % 5);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // All 32 are opened at once; a busy computer may take a moment longer
+        // to accept them. Then a moment more, for a 33rd to show if there were one.
+        for _ in 0..300 {
+            if connections.load(Ordering::SeqCst) >= STREAMS_AT_ONCE {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(connections.load(Ordering::SeqCst), STREAMS_AT_ONCE, "the other 8 wait for a turn");
         let mut timed_out = 0;
         for asked in asking {

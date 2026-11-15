@@ -181,6 +181,18 @@
   Pop $R0
 !macroend
 
+; Stops Captun's service where it is set to start with the computer, and
+; waits until it has (net.exe does). Nothing to stop where it is not set up:
+; sc.exe says so with an error, and nothing more is done. Changes $0.
+!macro CAPTUN_STOP_SERVICE
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" query Captun'
+  Pop $0
+  ${If} $0 == "0"
+    nsExec::ExecToLog '"$SYSDIR\net.exe" stop Captun'
+    Pop $0
+  ${EndIf}
+!macroend
+
 !macro NSIS_HOOK_PREINSTALL
   Push $0
   Push $1
@@ -259,6 +271,13 @@
     ${EndIf}
   ${EndIf}
 
+  ; 7. A service set to start with the computer ("Start with the computer"
+  ;    in Captun's settings) holds its program file open, and Windows
+  ;    starts it again when it is ended any other way. Only now, with
+  ;    nothing left that stops the install: stopped for the copy, and
+  ;    started again after it (post-install).
+  !insertmacro CAPTUN_STOP_SERVICE
+
   Pop $2
   Pop $1
   Pop $0
@@ -293,6 +312,19 @@
   ${If} $0 != "0"
     !insertmacro CAPTUN_WARN "${CAPTUN_WARN_USB_DRIVER}"
   ${EndIf}
+
+  ; A service set to start with the computer was stopped for the copy
+  ; (pre-install): started again, now from the new files. Where it is not
+  ; set up there is nothing to start.
+  nsExec::ExecToLog '"$SYSDIR\sc.exe" query Captun'
+  Pop $0
+  ${If} $0 == "0"
+    nsExec::ExecToLog '"$SYSDIR\net.exe" start Captun'
+    Pop $0
+    ${If} $0 != "0"
+      DetailPrint "Captun's service did not start again. Press Start in Captun."
+    ${EndIf}
+  ${EndIf}
   Pop $0
 !macroend
 
@@ -303,6 +335,20 @@
   ; changes too.
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
   Push $0
+  ; A service set to start with the computer goes before its files do:
+  ; stopped and taken out of what Windows starts, by the service program
+  ; itself. Its settings stay in its data folder, as this app's own stay
+  ; where they are. An update (/UPDATE) only stops it, for the copy; the
+  ; new installer starts it again.
+  ${If} $UpdateMode <> 1
+    nsExec::ExecToLog '"$INSTDIR\captun-daemon.exe" --remove-service'
+    Pop $0
+    ${If} $0 != "0"
+      DetailPrint "Captun's service could not be taken out of what starts with this computer."
+    ${EndIf}
+  ${Else}
+    !insertmacro CAPTUN_STOP_SERVICE
+  ${EndIf}
   ; The USB driver for phones and the certificate it was signed with go
   ; first, while the service that knows what it installed is still here.
   ; Nothing to tell anyone if they were never installed. An update
