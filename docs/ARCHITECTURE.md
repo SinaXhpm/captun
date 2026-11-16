@@ -162,7 +162,7 @@ inspection.
 | `captun-platform` | Hotspot backends (Windows: Mobile hotspot, falling back to the WLAN hosted network; Linux: NetworkManager, falling back to hostapd; macOS: observes the system's Internet Sharing) and interface discovery. The routing engine and capture steer by interface name, so any adapter the computer itself uses for internet (Ethernet, Wi-Fi, a VPN adapter) is a `direct` egress like any other. |
 | `captun-adb` | Captun's **built-in adb**: a native USB Android Debug Bridge client (via [`adb_client`] over libusb, compiled into the service — device discovery, CNXN/AUTH with a persistent RSA key, shell, install), so no external `adb` binary or Android platform-tools is needed. Drives no-app reverse tethering (the phone uses this computer's internet over the RNDIS/NCM link), with a post-session safety notice. Operations are modelled as pure, unit-tested `AdbOp` plans. |
 | `captun-usbdriver` | Captun's **USB driver for Android phones** on Windows: an INF that binds Windows' own WinUSB to every phone's USB debugging (ADB) interface by its compatible ID, a catalog for it signed on the computer with a one-off certificate whose key is destroyed once it has signed, and installing, removing and detecting it over the certificate stores, the driver store and the devices plugged in (see [USB driver for phones on Windows](#usb-driver-for-phones-on-windows)). Elsewhere it reports that no driver is needed. |
-| `captun-dhcp` | A minimal, bounds-checked DHCPv4 server for wired/USB **access networks**: it hands plugged-in devices an address, the gateway and DNS, and its leases are the source of truth for which devices are present. The wire codec never panics on hostile input; the lease pool and request handling are unit-tested without a socket. |
+| `captun-dhcp` | A minimal, bounds-checked DHCPv4 server for wired/USB **access networks**: it hands plugged-in devices an address, the gateway and DNS, and its leases are the source of truth for which devices are present. The wire codec never panics on hostile input; the lease pool and request handling are unit-tested without a socket. The pool runs on a monotonic clock, so a step of the system clock never expires every lease at once. Its leases are saved (`cable-leases.json` in the data folder, on every change, written whole) and put back when cable sharing starts again, in the same run or the next, so devices keep their addresses and stay known; a newcomer is never offered an address the neighbor table shows another device still using. New devices get addresses in a burst of half the pool, then ten a second. Cable sharing is started again when a settings change alters how it began (the system's own sharing with routing off, Captun's DNS on the gateway or this computer's DNS server with Captun's off), and on Linux when its adapter comes back under another index (a USB adapter plugged in again). |
 | `captun-ipc` | Protocol types, framing, transport, token handling and the client used by the GUI. |
 | `captun-tls` | HTTPS inspection certificates (see [HTTPS inspection](#https-inspection)): this install's own CA, its key kept where only the service can use it (a non-exportable CNG machine key on Windows, a root-only key file on Linux and macOS), site certificates made on demand and cached (also a rustls `ResolvesServerCert`), and what devices install (PEM, DER, fingerprint, iOS profile). Nothing uses it yet. |
 | `captun-daemon` | Wires everything together: the hub state, the monitor loop, DNS lifecycle, request handling, and log forwarding to the GUI. |
@@ -305,6 +305,42 @@ itself.
   (`/dev/net/tun`) is built into every mainstream distribution's kernel, so
   nothing ships for it. The AppImage cannot ask for packages; there the user
   installs them.
+
+## Running for months on a server
+
+Rules the service keeps so that it runs unattended (review 4, 2026-11):
+
+- **Nothing waits forever on the outside.** Every system tool runs through
+  `tools::output_within`, which reads its output on threads of its own and
+  stops it at a deadline (30 s, PowerShell 60 s, `systemctl` 120 s), and the
+  Windows hotspot calls are waited for with a limit too. Stopping, the
+  service undoes its changes within 60 s and lets its runtime go within 10 s
+  more; a Windows service reports progress while it stops.
+- **Settings that cannot be read do not stop it.** The service reads its own
+  file leniently (`Config::load_lenient`): settings a newer version wrote are
+  left out and named, so going back a version works. A file it cannot use at
+  all is set aside as `captun.toml.bad-<time>` and it starts without
+  settings, reachable from the app and the web page, which show why
+  (`ServiceStatus::settings_notice`). Only a file it cannot read stops it,
+  with the reason in its log.
+- **What a crash leaves is swept.** At start, device-rule chains named
+  `CAPTUN-` are found in `iptables -S` and removed; cable sharing puts its
+  address with `ip addr replace` and checks each rule (`-C`) before adding
+  it, so a start after a crash neither fails nor doubles rules. Every
+  iptables call waits for the system's lock (`-w 5`).
+- **The system's firewall.** Cable sharing (and the hostapd hotspot) put
+  their DHCP and DNS accepts at the top of INPUT, ahead of ufw's chains, and
+  the device rules accept them rather than hand them on. With firewalld
+  running, the shared port goes into its `trusted` zone for the run only
+  (over D-Bus, so NetworkManager never saves it) and back on stop.
+- **Forwarding** is turned on by writing `/proc/sys` only when it is off, and
+  put back as it was when the last shared network stops. Where `/proc/sys`
+  cannot be written (a container) and forwarding is on already, sharing
+  starts anyway. On networks bigger than the neighbor table's thresholds,
+  `gc_thresh1/2/3` are raised for the run, so devices are not forgotten
+  between two of their packets.
+- **Packages.** The systemd units ask for 65,536 open files; upgrading the
+  server package restarts the running services.
 
 ## Transparent routing
 
@@ -459,7 +495,28 @@ in two places:
   changes period applies at once. A device's allowance is its own, else its
   group's, else `network.device_quota` (`Config::quota_for`); each device
   counts its own use. Devices that used nothing for 62 days are forgotten
-  unless their allowance never starts over.
+  unless their allowance never starts over, and only at a real midnight (the
+  next day after the one that ended), never on a jump of the clock.
+- **Periods are told apart by their local start date** (`Counted::from_day`,
+  days from the common era), not by the moment they started: a change of
+  time zone (a server set up in UTC and corrected later, a container's `TZ`)
+  keeps the day, week and month a device is in. Files from before carry only
+  the moment, read back as a date in the time zone of now. Old day files are
+  pruned from the earlier of the day that ended and the day that began, so a
+  clock that ran far ahead and came back keeps the history.
+- **Saves survive a power cut.** Each file is written whole and flushed to
+  disk before it takes the old one's place, which stays beside it as
+  `.json.prev`; a damaged file is set aside (`.json.bad`) and the copy from
+  the save before is read instead.
+- At start the service logs the local time's offset, and warns where the
+  system has no time zone (no `TZ`, no `/etc/localtime`, or a `TZ` whose zone
+  file is missing): days, internet hours and allowances then follow UTC.
+- A question about a long span adds up whole past days from each device's
+  day total, kept in memory per file (and read again when the file changes),
+  so the Usage page asking every few minutes reads each day once. The page
+  asks one question at a time, every 30 s for hours and every 5 minutes for
+  days, and fetches a per-device export a month at a time, so hundreds of
+  devices over a year never pass the 4 MiB message limit.
 
 A device over its allowance goes into `Hub::over_quota`, which the policy
 takes (`PolicyEngine::with_over_quota`): without `then_kbps` its admission
@@ -477,8 +534,10 @@ allowance (a sign-in page with accounts closes that gap).
 Every 30 s (the first 5 s after the service starts) `egress_health.rs` opens
 one TCP connection to `cloudflare.com:443` through every outbound that is on
 (`block` ones aside), all at once, 8 s at most each, and keeps the time it
-took or the error. Two failed checks in a row make an outbound **down**; one
-that works makes it work again. `ServiceStatus::egress_health` carries each
+took or the error. Two failed checks in a row make an outbound **down**;
+three that work in a row make it work again, so an outbound that fails every
+other try stays down instead of going down and coming back every minute, its
+devices' connections moving each time. `ServiceStatus::egress_health` carries each
 outbound's state (not checked yet, working, down), its last time and error,
 and whether its traffic goes out its backup, for the Outbound page.
 
@@ -488,8 +547,11 @@ on (`Config::validate`), and the app does not let a backup be turned off or
 deleted while it is one. While an outbound is down and its backup is not,
 `Hub::egress_in_use` answers the backup for it, so new connections and DNS
 lookups (`engine_glue`'s `outbound_for`, `dns.rs`) go out the backup; when
-either flips, open connections are checked again (`recheck_all`) and move
-across. Without a backup nothing changes: a down outbound keeps its devices
+either flips, open connections are checked again (`recheck_all`). Those the
+down outbound carried end and reconnect through the backup; those opened
+through the backup carry on there while the backup works
+(`still_forwarded`), so an outbound coming back cuts nobody off and only new
+connections go back to it. Without a backup nothing changes: a down outbound keeps its devices
 on it, and the kill switch keeps them from going out any other way.
 
 ### Pausing a device and internet hours
@@ -773,6 +835,20 @@ What keeps every flow on the device's own outbound, or nowhere:
 
 ### Scale and fairness
 
+- **Sized for the computer** (`EngineLimits`, `captun-engine/src/limits.rs`).
+  At start the service raises its open-file limit to the system's hard
+  limit (`raise_open_file_limit`; the systemd units ask for 65,536) and
+  reads the memory it may use (`usable_memory_bytes`: on Linux the smaller of
+  the memory and its cgroup's limit). `EngineLimits::scaled` gives the engine
+  3/4 of the open files and half of the memory, each TCP connection costed at
+  160 KiB and each UDP flow at 16 KiB, between 256 and 65,536 each; past
+  1024 connections the rest get the small buffers. Each device may then hold
+  a sixteenth of the engine, never less than 256 (an access point in router
+  mode is one device). Windows counts on 32,768 open files. The figures
+  below are the engine's own defaults, which tests and a computer that
+  cannot be read keep. Every connection or flow turned away is counted by
+  why, said in the log once a minute at most, and shown on Home
+  (`RoutingStatus::full`) for a minute after the engine was full.
 - Per device: 256 TCP connections, 64 of them in their handshake at once, and
   256 UDP flows, inside the engine's 4096 connections, 1024 handshakes in
   progress and 4096 flows. The TCP caps count over all the TCP stacks below.
@@ -859,17 +935,20 @@ What keeps every flow on the device's own outbound, or nowhere:
 - Rules with address ranges are compiled into sorted, merged ranges and
   searched by bisection. Protocol and port are checked first.
 - Connections to DNS servers (TCP, DoT, DoH on HTTP/1.1 keep-alive) are
-  reused for up to 25 s after their last answer. At most 32 queries to one DNS
-  server through one outbound use a connection at once; the others wait their
-  turn (within the 5 s a query may take) and take a connection one of them put
-  back, so a burst opens 32 connections at most rather than one (and a
-  handshake) each. One device gets 8 of those turns at most, and its other
+  reused for up to 25 s after their last answer. At most 256 queries to one DNS
+  server through one outbound use a connection at once (each carries one
+  query at a time, so a few devices asking slow names must not hold every
+  turn); the others wait their turn (within the 5 s a query may take) and
+  take a connection one of them put back, so a burst opens 256 connections at
+  most rather than one (and a handshake) each. One device gets 8 of those
+  turns at most, and its other
   queries wait behind its own, so a device whose names are slow to look up
   does not hold up the others. A query whose 5 s run out while it waits for a
   turn was never sent, and does not count against the DNS server (see below).
   Once its queries are answered, an outbound keeps 16 idle connections to a
   DNS server (while others are being asked, as many as they may want, so up
-  to 32), and a DNS server keeps 64 over all outbounds, the one put back
+  to 256), and a DNS server keeps 64 over all outbounds (never closing one a
+  waiting query is about to take), the one put back
   longest ago going first. A kept connection idle more than 3 s
   that does not answer within 1.5 s is given up on and the query asked again
   on a new one; one used more recently gets the whole 5 s. Connections belong
@@ -888,7 +967,10 @@ What keeps every flow on the device's own outbound, or nowhere:
   (`local_dns.rs`, before a task is made for the query) both ask first and
   drop what is refused, and the device asks again. A query counts until its
   answer is handed back. The TCP server takes 256 connections, each
-  answering one query at a time.
+  answering one query at a time. Once 256 queries wait on one DNS server
+  through one outbound and it has answered none of them for 2 s, more are
+  answered at once, so one outbound that stopped answering never takes the
+  places of devices on the others.
 - The lookup log reaches the GUI in batches, not one message per lookup:
   while a GUI is connected and the log is on, the service keeps the lookups
   that come in (at most 500 and 1 MiB written out; the oldest are left out
@@ -910,7 +992,15 @@ What keeps every flow on the device's own outbound, or nowhere:
   on its own networks, get SERVFAIL. A lookup sent through a network
   adapter that fails gets SERVFAIL, as one through a proxy does: this
   computer's resolver would go out its own way, around the adapter, to a
-  network whose answers the adapter may be there to avoid.
+  network whose answers the adapter may be there to avoid. The same count of
+  errors holds for every outbound: while a DNS server counts as unreachable
+  through a proxy, a VPN link or a chosen adapter, its queries get SERVFAIL
+  at once (one about every 5 s still tries it) instead of each waiting 5 s.
+- Names learned from lookups (`names.rs`, to judge connections that say no
+  name, such as QUIC) turn over every 15 minutes and on 2048 new addresses
+  per device, so a name neither looked up again nor used goes after 15-30
+  minutes; up to 4096 devices and 64 MiB, the least recently active devices'
+  older names going first when it is full.
 - Rules with online lists match against compiled lists shared by every rule
   and every rebuild of the policy: a few hash probes per name, plus one pass
   over it for all of a list's keywords together (Aho-Corasick), and a
@@ -1064,8 +1154,21 @@ browser, and the window buttons are not drawn.
   here (DNS rebinding) gets 421. Pages are served with the native app's
   content security policy, framing refused and no referrer; nothing outside
   the built pages is ever served.
-- **Size.** Bodies are capped at 8 MB, headers must arrive within 15 s, and
-  at most 256 connections are open.
+- **Size and time.** Before signing in a body may hold 8 KiB (refused
+  unread when it says it is bigger, and read into a typed form, never a
+  JSON tree), after it 8 MiB, of which a command reads only its own
+  arguments. Headers must arrive within 15 s, bodies within 30 s, answers
+  within 60 s (the event stream excepted), and a visitor must take what is
+  sent within 30 s. At most 256 connections are open, 16 from one address (an
+  IPv6 one by its /64).
+- **Sign-in checks.** One at a time over all, one per address, at most 4
+  waiting (more get 429); a try counts before the slow check runs, and an
+  address that must wait is turned away before its body is read.
+- **Event streams.** Every page's stream gets the same frames without
+  copies; a stream that falls behind, or whose queue (256 frames, 8 MiB)
+  fills, is ended, and the page asks again for the settings, the status, the
+  device list, the lists and the Capture record whenever its stream opens
+  again, so a slow or frozen tab never holds memory or stays out of date.
 - **Settings.** With the native app keeping them, a change made in the
   browser reaches the service, whose `ConfigChanged` makes the app save it.
   Without the app the service keeps them in its own file (`--config`).

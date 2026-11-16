@@ -18,8 +18,140 @@
 //! theirs on `PATH` can hold what PowerShell finds for a command. So a tool
 //! starts with an empty environment and gets back only
 //! [`windows_environment`], built from the Windows folder.
+//!
+//! Every tool also runs with a deadline ([`output`], [`output_within`]): one
+//! that hangs (a lock another program holds, a system service that does
+//! not answer) must not hold the service, its monitor or its stop forever.
 
-use std::ffi::OsString;
+use std::{
+    ffi::OsString,
+    io::{self, Read},
+    process::{Command, Output, Stdio},
+    sync::{Arc, Mutex, PoisonError, mpsc},
+    time::{Duration, Instant},
+};
+
+/// How long a system tool (ip, iptables, nmcli, netsh, firewall-cmd, …)
+/// gets. They answer in well under a second; one still running after this
+/// is stuck. iptables waits 5 s at most for its lock (`-w 5`), well inside.
+pub(crate) const TOOL_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long PowerShell gets: slow to start on a busy computer (its .NET
+/// runtime, and the antivirus checking it), and its network and firewall
+/// commands take seconds of their own.
+pub(crate) const POWERSHELL_LIMIT: Duration = Duration::from_secs(60);
+
+/// The deadline `program` gets ([`POWERSHELL_LIMIT`] or [`TOOL_LIMIT`]).
+pub(crate) fn limit_for(program: &str) -> Duration {
+    if tool_name(program).eq_ignore_ascii_case("powershell") { POWERSHELL_LIMIT } else { TOOL_LIMIT }
+}
+
+/// Runs `command` as `.output()` does, within the deadline its tool gets
+/// ([`limit_for`]).
+pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
+    let limit = limit_for(&command.get_program().to_string_lossy());
+    output_within(command, limit)
+}
+
+/// The error for a tool stopped at its deadline: it names the tool.
+fn timed_out(program: &str, limit: Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("{} did not finish within {} s and was stopped", tool_name(program), limit.as_secs()),
+    )
+}
+
+/// Runs `command` as `.output()` does, but for `limit` at most: past it the
+/// tool is stopped (killed, and waited for so nothing is left behind) and
+/// the error, of kind `TimedOut`, names it. What it prints is read on
+/// threads of its own as it comes, so a tool that prints a lot never stalls
+/// on a full pipe. Blocking: call it off the async threads.
+pub(crate) fn output_within(command: &mut Command, limit: Duration) -> io::Result<Output> {
+    let started = Instant::now();
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stop = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let (stdout, stderr) = match (Pipe::read(child.stdout.take()), Pipe::read(child.stderr.take())) {
+        (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+        (Err(e), _) | (_, Err(e)) => {
+            stop(&mut child);
+            return Err(e);
+        }
+    };
+    // Short naps at first: most tools are done within milliseconds.
+    let mut nap = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                stop(&mut child);
+                return Err(e);
+            }
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= limit {
+            stop(&mut child);
+            return Err(timed_out(&program, limit));
+        }
+        std::thread::sleep(nap.min(limit - elapsed));
+        nap = (nap * 2).min(Duration::from_millis(50));
+    };
+    // A program the tool started may still hold its output open: what is
+    // left is waited for until the deadline, and a moment at least.
+    let until = (started + limit).max(Instant::now() + Duration::from_secs(1));
+    Ok(Output { status, stdout: stdout.take(until), stderr: stderr.take(until) })
+}
+
+/// [`output_within`] for a Tokio command, awaited on the async threads: past
+/// `limit` the tool is killed (and reaped by Tokio) and the error names it.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+pub(crate) async fn output_within_async(command: &mut tokio::process::Command, limit: Duration) -> io::Result<Output> {
+    let program = command.as_std().get_program().to_string_lossy().into_owned();
+    command.kill_on_drop(true);
+    match tokio::time::timeout(limit, command.output()).await {
+        Ok(output) => output,
+        Err(_) => Err(timed_out(&program, limit)),
+    }
+}
+
+/// One of a tool's outputs, read to its end on a thread of its own.
+struct Pipe {
+    read: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl Pipe {
+    fn read(pipe: Option<impl Read + Send + 'static>) -> io::Result<Self> {
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (finished, done) = mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            let into = Arc::clone(&read);
+            std::thread::Builder::new().name("captun-tool-output".into()).spawn(move || {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => into.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&chunk[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = finished.send(());
+            })?;
+        }
+        Ok(Self { read, done })
+    }
+
+    /// What was read, once the pipe has ended or `until` has passed.
+    fn take(self, until: Instant) -> Vec<u8> {
+        let _ = self.done.recv_timeout(until.saturating_duration_since(Instant::now()));
+        std::mem::take(&mut *self.read.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
 
 /// Windows PowerShell 5.1, part of every supported Windows.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -44,9 +176,9 @@ pub(crate) fn system_tool(relative: &str) -> String {
 /// [`windows_environment`] and nothing else, and without a console window.
 /// Elsewhere the command is left as it is.
 #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos")), allow(dead_code))]
-pub(crate) fn command(program: &str) -> std::process::Command {
+pub(crate) fn command(program: &str) -> Command {
     #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut command = std::process::Command::new(program);
+    let mut command = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -188,7 +320,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_tool_sees_nothing_of_this_processs_environment() {
-        let out = command(&system_tool(r"System32\cmd.exe")).args(["/d", "/c", "set"]).output().unwrap();
+        let out = output(command(&system_tool(r"System32\cmd.exe")).args(["/d", "/c", "set"])).unwrap();
         assert!(out.status.success());
         let seen = String::from_utf8_lossy(&out.stdout).to_ascii_uppercase();
         let windows = windows_folder().trim_end_matches('\\').to_ascii_uppercase();
@@ -210,7 +342,7 @@ mod tests {
     #[test]
     fn powershell_loads_modules_only_from_windows_folders() {
         let script = "$env:PSModulePath; (Get-Command Get-NetIPInterface).Module.ModuleBase";
-        let out = command(&system_tool(POWERSHELL)).args(["-NoProfile", "-NonInteractive", "-Command", script]).output().unwrap();
+        let out = output(command(&system_tool(POWERSHELL)).args(["-NoProfile", "-NonInteractive", "-Command", script])).unwrap();
         let said = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
         assert!(out.status.success(), "{said} {}", String::from_utf8_lossy(&out.stderr));
         let mut lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -222,6 +354,114 @@ mod tests {
         assert!(module_path.split(';').all(|folder| own.iter().any(|o| folder.trim_end_matches('\\') == o)), "{module_path}");
         let base = lines.next().unwrap();
         assert!(base.starts_with(&format!(r"{windows}\system32\windowspowershell\v1.0\modules\")), "{base}");
+    }
+
+    /// A command that sleeps for `secs` and then creates `mark`, which it
+    /// never gets to when it is stopped first.
+    fn sleeper(secs: u32, mark: &std::path::Path) -> Command {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // cmd starts at once; ping waits a second between its echoes.
+            // Given as it is: cmd reads its command line its own way.
+            let mut sleeper = command(&system_tool(r"System32\cmd.exe"));
+            sleeper.raw_arg(format!("/d /c ping -n {} 127.0.0.1 & echo late> {}", secs + 1, mark.display()));
+            sleeper
+        }
+        #[cfg(not(windows))]
+        {
+            let mut sleeper = Command::new("sh");
+            sleeper.args(["-c", &format!("sleep {secs}; echo late > '{}'", mark.display())]);
+            sleeper
+        }
+    }
+
+    #[test]
+    fn a_tool_past_its_deadline_is_stopped_and_named() {
+        let mark = std::env::temp_dir().join(format!("captun-late-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let started = Instant::now();
+        let error = output_within(&mut sleeper(4, &mark), Duration::from_secs(1)).unwrap_err();
+        // Back at the deadline, not when the tool (or what it started, which
+        // still holds the output open on Windows) would have ended.
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let said = error.to_string();
+        assert!(said.contains(if cfg!(windows) { "cmd" } else { "sh" }) && said.contains("did not finish within 1 s"), "{said}");
+        // It was stopped: what it would have done after the sleep never happens.
+        std::thread::sleep(Duration::from_secs(5).saturating_sub(started.elapsed()) + Duration::from_secs(1));
+        assert!(!mark.exists(), "the tool kept running");
+    }
+
+    #[test]
+    fn a_tool_that_prints_a_lot_is_read_to_the_end() {
+        const SIZE: usize = 1 << 20;
+        #[cfg(windows)]
+        let mut tool = {
+            let mut tool = command(&system_tool(POWERSHELL));
+            let script = format!("[Console]::Out.Write('o' * {SIZE}); [Console]::Error.Write('e' * {SIZE}); [Console]::Out.Write('!')");
+            tool.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            tool
+        };
+        #[cfg(not(windows))]
+        let mut tool = {
+            let mut tool = Command::new("sh");
+            tool.args(["-c", &format!("head -c {SIZE} /dev/zero | tr '\\0' o; head -c {SIZE} /dev/zero | tr '\\0' e >&2; printf '!'")]);
+            tool
+        };
+        // Both outputs fill their pipes many times over: read as they come,
+        // neither stalls the tool.
+        let out = output_within(&mut tool, POWERSHELL_LIMIT).unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(500)]));
+        assert_eq!(out.stdout.len(), SIZE + 1);
+        assert!(out.stdout.ends_with(b"o!"));
+        assert_eq!(out.stderr.iter().filter(|b| **b == b'e').count(), SIZE);
+    }
+
+    #[test]
+    fn a_quick_tool_gives_its_output_as_output_would() {
+        #[cfg(windows)]
+        let mut tool = {
+            use std::os::windows::process::CommandExt;
+            let mut tool = command(&system_tool(r"System32\cmd.exe"));
+            tool.raw_arg("/d /c echo said& exit 3");
+            tool
+        };
+        #[cfg(not(windows))]
+        let mut tool = {
+            let mut tool = Command::new("sh");
+            tool.args(["-c", "echo said; exit 3"]);
+            tool
+        };
+        let started = Instant::now();
+        let out = output(&mut tool).unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "said");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // A tool that is not there fails as `.output()` does.
+        let missing = output(&mut Command::new("captun-no-such-tool")).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn powershell_gets_longer_than_other_tools() {
+        assert_eq!(limit_for(&system_tool(POWERSHELL)), POWERSHELL_LIMIT);
+        assert_eq!(limit_for("iptables"), TOOL_LIMIT);
+        assert!(POWERSHELL_LIMIT > TOOL_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn an_awaited_tool_past_its_deadline_is_stopped_and_named() {
+        let mark = std::env::temp_dir().join(format!("captun-late-async-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let mut tool = tokio::process::Command::from(sleeper(4, &mark));
+        let started = Instant::now();
+        let error = output_within_async(&mut tool, Duration::from_secs(1)).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("did not finish"), "{error}");
+        tokio::time::sleep(Duration::from_secs(5).saturating_sub(started.elapsed()) + Duration::from_secs(1)).await;
+        assert!(!mark.exists(), "the tool kept running");
     }
 
     #[test]

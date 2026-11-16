@@ -89,10 +89,11 @@ mod windows {
     /// own environment and without flashing a console window when the GUI
     /// asks.
     fn powershell(script: &str) -> std::io::Result<std::process::Output> {
-        crate::tools::command(&crate::tools::system_tool(crate::tools::POWERSHELL))
-            .args(["-NoProfile", "-NonInteractive", "-Command"])
-            .arg(format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {script}"))
-            .output()
+        crate::tools::output(
+            crate::tools::command(&crate::tools::system_tool(crate::tools::POWERSHELL))
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(format!("[Console]::OutputEncoding = [Text.Encoding]::UTF8; {script}")),
+        )
     }
 
     pub(super) fn disabled_adapters() -> Vec<String> {
@@ -143,13 +144,16 @@ mod windows {
     }
 
     /// Turns software-switched-off Wi-Fi radios on (the Wi-Fi quick toggle or
-    /// airplane mode). Returns whether one was switched.
-    fn radio_on() -> windows::core::Result<bool> {
-        Radio::RequestAccessAsync()?.get()?;
+    /// airplane mode). Returns whether one was switched. Each step is waited
+    /// for a limited time: a radio that never answers must not hold the start.
+    fn radio_on() -> Result<bool, String> {
+        use crate::windows::{LIST_LIMIT, SWITCH_LIMIT, finish};
+        finish!(Radio::RequestAccessAsync(), LIST_LIMIT)?;
         let mut switched = false;
-        for radio in &Radio::GetRadiosAsync()?.get()? {
-            if radio.Kind()? == RadioKind::WiFi && radio.State()? == RadioState::Off {
-                radio.SetStateAsync(RadioState::On)?.get()?;
+        for radio in &finish!(Radio::GetRadiosAsync(), LIST_LIMIT)? {
+            let off = radio.Kind().is_ok_and(|kind| kind == RadioKind::WiFi) && radio.State().is_ok_and(|state| state == RadioState::Off);
+            if off {
+                finish!(radio.SetStateAsync(RadioState::On), SWITCH_LIMIT)?;
                 switched = true;
             }
         }
@@ -162,7 +166,9 @@ mod linux {
     use tokio::process::Command;
 
     async fn quietly(program: &str, args: &[&str]) -> bool {
-        Command::new(program).args(args).output().await.is_ok_and(|out| out.status.success())
+        crate::tools::output_within_async(Command::new(program).args(args), crate::tools::TOOL_LIMIT)
+            .await
+            .is_ok_and(|out| out.status.success())
     }
 
     pub(super) async fn prepare() -> Vec<String> {

@@ -30,21 +30,31 @@ const TARGET: &str = "cloudflare.com:443";
 /// Failed checks in a row before an outbound counts as down: one lost
 /// connection is not an outage.
 const DOWN_AFTER: u32 = 2;
+/// Checks in a row that must work before a down outbound counts as working
+/// again: an outbound that fails every other try would otherwise go down
+/// and come back every minute or so, and its devices' connections move each
+/// time.
+const UP_AFTER: u32 = 3;
 
 /// What the checks found about one outbound.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Health {
     /// Failed checks in a row.
     failures: u32,
+    /// Checks that worked in a row.
+    successes: u32,
+    /// Counted as down: since [`DOWN_AFTER`] failures in a row, until
+    /// [`UP_AFTER`] successes in a row.
+    is_down: bool,
     latency_ms: Option<u64>,
     checked_at_ms: Option<u64>,
     error: Option<String>,
 }
 
 impl Health {
-    /// Its last checks failed.
+    /// Its checks failed, and have not worked again for long enough since.
     pub(crate) fn down(&self) -> bool {
-        self.failures >= DOWN_AFTER
+        self.is_down
     }
 
     fn state(&self) -> EgressHealthState {
@@ -62,12 +72,20 @@ impl Health {
         match result {
             Ok(latency_ms) => {
                 self.failures = 0;
+                self.successes = self.successes.saturating_add(1);
                 self.latency_ms = Some(latency_ms);
                 self.error = None;
+                if self.successes >= UP_AFTER {
+                    self.is_down = false;
+                }
             }
             Err(why) => {
+                self.successes = 0;
                 self.failures = self.failures.saturating_add(1);
                 self.error = Some(why);
+                if self.failures >= DOWN_AFTER {
+                    self.is_down = true;
+                }
             }
         }
         self.checked_at_ms = Some(at_ms);
@@ -165,6 +183,11 @@ impl Hub {
         in_use(&config, &lock(&self.egress_health), id)
     }
 
+    /// Whether the checks count `id` as down now.
+    pub(crate) fn egress_down(&self, id: &EgressId) -> bool {
+        lock(&self.egress_health).get(id).is_some_and(Health::down)
+    }
+
     /// How each outbound's health checks stand, for the app.
     pub(crate) fn egress_health_view(&self, config: &Config) -> Vec<EgressHealth> {
         let health = lock(&self.egress_health);
@@ -226,8 +249,23 @@ mod tests {
         assert_eq!(health.state(), EgressHealthState::Working);
         assert!(health.record(Err("refused".into()), 2), "the second makes it down");
         assert_eq!(health.state(), EgressHealthState::Down);
-        assert!(health.record(Ok(40), 3), "one success brings it back");
-        assert_eq!((health.state(), health.latency_ms, health.error.clone()), (EgressHealthState::Working, Some(40), None));
+        assert!(!health.record(Ok(40), 3), "one success does not bring it back");
+        assert!(!health.record(Ok(41), 4));
+        assert_eq!(health.state(), EgressHealthState::Down);
+        assert!(health.record(Ok(42), 5), "the third in a row does");
+        assert_eq!((health.state(), health.latency_ms, health.error.clone()), (EgressHealthState::Working, Some(42), None));
+    }
+
+    #[test]
+    fn an_outbound_that_fails_every_other_check_stays_down() {
+        let mut health = checked(&[Err("x".into()), Err("x".into())]);
+        let mut changes = 0;
+        for i in 0..20u64 {
+            let result = if i % 2 == 0 { Ok(30) } else { Err("x".into()) };
+            changes += usize::from(health.record(result, 10 + i));
+        }
+        assert_eq!(changes, 0, "no going down and coming back each minute");
+        assert!(health.down());
     }
 
     #[test]

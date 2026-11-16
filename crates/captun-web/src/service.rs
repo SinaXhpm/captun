@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use captun_ipc::{CallError, Endpoint, Event, IpcClient, PROTOCOL_VERSION, Request, Response, Token};
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
@@ -17,6 +18,11 @@ use tracing::{info, warn};
 use crate::api::{ApiError, Code};
 
 const RETRY: Duration = Duration::from_secs(2);
+/// Event frames kept for the page that has taken the fewest. Each page's
+/// stream takes them as they come and is ended when it falls behind, so
+/// this only covers the moment before it runs; kept small, as one frame
+/// may be a batch of recorded connections of up to 1 MiB.
+const EVENT_FRAMES: usize = 64;
 
 /// What the pages show about the connection: the desktop app's
 /// `ConnectionStatus`, with nothing pending (the service keeps the settings).
@@ -40,8 +46,9 @@ pub(crate) struct Service {
     token_path: PathBuf,
     client: RwLock<Option<Arc<IpcClient>>>,
     status: Mutex<ConnectionStatus>,
-    /// Events as ready-made server-sent event frames.
-    events: broadcast::Sender<Arc<str>>,
+    /// Events as ready-made server-sent event frames, shared by every
+    /// page's stream rather than copied for each.
+    events: broadcast::Sender<Bytes>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -49,8 +56,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// One server-sent event: its name and one line of JSON.
-pub(crate) fn frame(name: &str, json: &str) -> Arc<str> {
-    format!("event: {name}\ndata: {json}\n\n").into()
+pub(crate) fn frame(name: &str, json: &str) -> Bytes {
+    Bytes::from(format!("event: {name}\ndata: {json}\n\n"))
 }
 
 impl Service {
@@ -67,7 +74,7 @@ impl Service {
             settings_notice: None,
             service_notice: None,
         };
-        let (events, _) = broadcast::channel(512);
+        let (events, _) = broadcast::channel(EVENT_FRAMES);
         Arc::new(Self { endpoint, token_path, client: RwLock::new(None), status: Mutex::new(status), events })
     }
 
@@ -75,7 +82,7 @@ impl Service {
         lock(&self.status).clone()
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<str>> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Bytes> {
         self.events.subscribe()
     }
 

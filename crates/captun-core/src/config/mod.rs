@@ -34,6 +34,51 @@ pub enum ConfigError {
     Invalid(Vec<String>),
 }
 
+/// Settings read leniently from a file ([`Config::from_toml_lenient`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lenient {
+    pub config: Config,
+    /// Where the settings this version does not know stood, as dotted paths
+    /// (`proxy`, `client.web`): left out, and gone with the next save.
+    pub ignored: Vec<String>,
+}
+
+/// The name serde called unknown, and the names it expected there, from its
+/// message ("unknown field `x`, expected one of `a`, `b`").
+fn unknown_field(message: &str) -> Option<(String, Vec<String>)> {
+    let rest = message.strip_prefix("unknown field `")?;
+    let (field, rest) = rest.split_once('`')?;
+    let expected = rest.split('`').skip(1).step_by(2).map(str::to_owned).collect();
+    Some((field.to_owned(), expected))
+}
+
+/// Leaves `field` out of every table that holds it beside nothing but the
+/// names serde `expected`: the table it was refused in. Says whether any was.
+fn leave_out(table: &mut toml::Table, field: &str, expected: &[String], path: &str, ignored: &mut Vec<String>) -> bool {
+    let here = |name: &str| if path.is_empty() { name.to_owned() } else { format!("{path}.{name}") };
+    let mut left_out = false;
+    if table.contains_key(field) && table.keys().all(|key| key == field || expected.iter().any(|e| e == key)) {
+        table.remove(field);
+        ignored.push(here(field));
+        left_out = true;
+    }
+    for (name, value) in table.iter_mut() {
+        let inner = here(name);
+        match value {
+            toml::Value::Table(inner_table) => left_out |= leave_out(inner_table, field, expected, &inner, ignored),
+            toml::Value::Array(items) => {
+                for item in items {
+                    if let toml::Value::Table(inner_table) = item {
+                        left_out |= leave_out(inner_table, field, expected, &inner, ignored);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    left_out
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -105,6 +150,42 @@ impl Config {
         }
     }
 
+    /// Like [`Self::from_toml`], but settings this version does not know are
+    /// left out rather than refused, and named in the result: a newer
+    /// version wrote them, and going back to this one must not stop the
+    /// service. Anything else wrong still fails. Settings given over IPC stay
+    /// strict ([`Self::from_toml`], serde's own checks).
+    pub fn from_toml_lenient(text: &str) -> Result<Lenient, ConfigError> {
+        let mut table: toml::Table = toml::from_str(text)?;
+        let mut ignored = Vec::new();
+        // Each round leaves out one unknown name (wherever it stands); a file
+        // can hardly hold more than this many a newer version added.
+        for _ in 0..64 {
+            match Self::deserialize(toml::Value::Table(table.clone())) {
+                Ok(config) => {
+                    config.validate()?;
+                    return Ok(Lenient { config, ignored });
+                }
+                Err(e) => {
+                    let Some((field, expected)) = unknown_field(e.message()) else { return Err(e.into()) };
+                    if !leave_out(&mut table, &field, &expected, "", &mut ignored) {
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+        Err(ConfigError::Invalid(vec!["too many settings this version does not know".into()]))
+    }
+
+    /// [`Self::from_toml_lenient`] for a file; defaults when there is none.
+    pub fn load_lenient(path: &Path) -> Result<Lenient, ConfigError> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::from_toml_lenient(&text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Lenient { config: Self::default(), ignored: Vec::new() }),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Validates, then writes atomically (temp file + rename) so a crash never
     /// leaves a truncated config. The file holds secrets, so on Unix it is
     /// created owner-only.
@@ -147,11 +228,30 @@ impl Config {
     /// The data allowance `mac` has: its own, else its group's, else the one
     /// every device has; none when none of them sets one.
     pub fn quota_for(&self, mac: &MacAddr) -> Option<Quota> {
-        let profile = self.client(mac);
+        self.quota_of(self.client(mac))
+    }
+
+    /// [`Self::quota_for`] for a device whose saved profile (if any) was
+    /// looked up already: over many devices, look them up in [`Self::profiles`]
+    /// rather than one by one.
+    pub fn quota_of(&self, profile: Option<&ClientProfile>) -> Option<Quota> {
         profile
             .and_then(|p| p.quota)
             .or_else(|| profile.and_then(|p| p.group.as_deref()).and_then(|g| self.group(g)).and_then(|g| g.quota))
             .or(self.network.device_quota)
+    }
+
+    /// Whether any device can have a data allowance at all: when none does,
+    /// the work of counting against them can be skipped.
+    pub fn has_quotas(&self) -> bool {
+        self.network.device_quota.is_some()
+            || self.clients.iter().any(|c| c.quota.is_some())
+            || self.groups.iter().any(|g| g.quota.is_some())
+    }
+
+    /// The saved devices by hardware address.
+    pub fn profiles(&self) -> std::collections::HashMap<MacAddr, &ClientProfile> {
+        self.clients.iter().map(|c| (c.mac, c)).collect()
     }
 
     /// Returns the profile for `mac`, creating an empty one if needed.

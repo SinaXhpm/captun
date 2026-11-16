@@ -408,7 +408,11 @@ pub(crate) fn refused_locally(hub: &Hub, request: &FlowRequest<'_>) -> bool {
 fn outbound_for(hub: &Hub, egress: &captun_core::EgressId, protocol: Protocol) -> Option<Arc<dyn captun_outbound::Outbound>> {
     // Its backup while it is down: an open flow it carried then no longer
     // goes out the same outbound, so it ends and reconnects through the backup.
-    let egress = &hub.egress_in_use(egress);
+    carrier_of(hub, &hub.egress_in_use(egress), protocol)
+}
+
+/// The outbound `egress` itself sends `protocol` through, backup or not.
+fn carrier_of(hub: &Hub, egress: &captun_core::EgressId, protocol: Protocol) -> Option<Arc<dyn captun_outbound::Outbound>> {
     let outbounds = hub.outbounds();
     let selected = match protocol {
         Protocol::Udp => outbounds.for_udp(egress),
@@ -452,8 +456,19 @@ fn decide_flow(hub: &Hub, policy: &PolicyEngine, mac: MacAddr, request: &FlowReq
 /// hotspot dispatcher and reverse tethering.
 pub(crate) fn still_forwarded(hub: &Hub, mac: MacAddr, request: &FlowRequest<'_>, outbound: &EgressId) -> bool {
     let decision = decide_flow(hub, &hub.policy(), mac, request);
-    decision.verdict == Verdict::Allow
-        && outbound_for(hub, &decision.egress, request.protocol).is_some_and(|carrier| carrier.id() == outbound)
+    if decision.verdict != Verdict::Allow {
+        return false;
+    }
+    if outbound_for(hub, &decision.egress, request.protocol).is_some_and(|carrier| carrier.id() == outbound) {
+        return true;
+    }
+    // Opened through the backup while its outbound was down, and the backup
+    // still works: it carries on there until it ends. Only new connections
+    // go back, so an outbound coming back cuts nobody off.
+    let backup = hub.config().egress(&decision.egress).and_then(|e| e.fallback.clone());
+    backup.is_some_and(|backup| {
+        !hub.egress_down(&backup) && carrier_of(hub, &backup, request.protocol).is_some_and(|carrier| carrier.id() == outbound)
+    })
 }
 
 /// Runs the policy for one known station and builds the forward action, applying

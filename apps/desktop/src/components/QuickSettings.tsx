@@ -202,7 +202,12 @@ function InternetQuick({ config }: { config: Config }) {
       );
       break;
     case "active":
-      line = (
+      line = routing?.full ? (
+        <p className="quick-state quick-state-failed" role="alert">
+          <CircleAlert size={14} aria-hidden="true" />
+          <span>Applies now, but at its limit: new connections were turned away in the last minute. The service's log says more.</span>
+        </p>
+      ) : (
         <p className="quick-state quick-state-ok">
           <CircleCheck size={14} aria-hidden="true" />
           <span>

@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -293,12 +293,37 @@ fn watch_phone_route(net: ReverseNet) -> AbortOnDrop {
 /// reverts the OS changes.
 struct AccessSession {
     interface: String,
+    /// The adapter's index when it started: a USB adapter plugged in again
+    /// comes back under another.
+    index: u32,
+    started: Instant,
     gateway: Ipv4Addr,
     network: Ipv4Addr,
     prefix_len: u8,
-    nat: bool,
+    /// How it was started: a settings change that changes this starts it again.
+    plan: CablePlan,
     dhcp: captun_dhcp::DhcpServer,
     _net: captun_platform::access::AccessGuard,
+}
+
+/// How cable sharing gives its devices a way out and a DNS server under some
+/// settings. Both are fixed as it starts (the system's own sharing, the DHCP
+/// answers), so a change of settings that changes them starts it again:
+/// turning routing off must bring the system's sharing back, or its devices
+/// have no way out; turning Captun's DNS off must hand them another DNS
+/// server, or nothing answers their lookups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CablePlan {
+    /// The system shares the internet itself (NAT), not Captun's routing.
+    nat: bool,
+    /// Captun answers the devices' lookups on the gateway; otherwise they are
+    /// given this computer's own DNS server.
+    dns_on_gateway: bool,
+}
+
+fn cable_plan(config: &Config) -> CablePlan {
+    let routed = config.network.transparent_routing && capture::supports_transparent_routing();
+    CablePlan { nat: config.access_network.nat && !routed, dns_on_gateway: dns_config(config).is_some() }
 }
 
 /// The phone is using this PC's internet (reverse tethering). The inbound proxy
@@ -402,6 +427,22 @@ fn access_point_restarts(previous: &Config, next: &Config, shares_through_system
         || (previous.network.isolate_clients != next.network.isolate_clients && reach::wifi_isolation_supported())
         || (routed(previous) && !routed(next) && !shares_through_system)
 }
+
+/// How much the routing engine carries at once on this computer, worked out
+/// at start ([`set_engine_limits`]); today's fixed amounts until then (tests).
+static ENGINE_LIMITS: std::sync::OnceLock<captun_engine::EngineLimits> = std::sync::OnceLock::new();
+
+pub(crate) fn set_engine_limits(limits: captun_engine::EngineLimits) {
+    let _ = ENGINE_LIMITS.set(limits);
+}
+
+fn engine_limits() -> captun_engine::EngineLimits {
+    ENGINE_LIMITS.get().copied().unwrap_or_default()
+}
+
+/// How long after the routing engine or the proxy server last turned
+/// everyone's new connections away the status still says it is full.
+pub(crate) const FULL_SHOWN_FOR: Duration = Duration::from_secs(60);
 
 /// How many offline devices with nothing saved the device list sends the
 /// GUI: those seen most recently. Bounds the list's message, whatever a
@@ -520,6 +561,21 @@ pub(crate) struct Hub {
     routing_error: Mutex<Option<String>>,
     /// Why cable sharing was stopped by the kill switch, until it starts again.
     access_error: Mutex<Option<String>>,
+    /// Since when cable sharing's adapter has not been as it was started on
+    /// (see `check_cable_port`), and whether that was said in the log.
+    cable_unwell: Mutex<Option<(Instant, bool)>>,
+    /// Where cable sharing's leases are saved (none in tests), and the
+    /// leases' revision saved last.
+    cable_leases_file: Option<PathBuf>,
+    cable_leases_saved: AtomicU64,
+    /// What the admin is told about the settings read at start, until
+    /// settings are saved again (see `ServiceStatus::settings_notice`).
+    settings_notice: Mutex<Option<String>>,
+    /// Settings saved and still being put in force (`commit` reads the lists
+    /// they name first, which can take seconds): what `GetConfig` answers
+    /// meanwhile, so an admin saving another change then builds on them and
+    /// does not undo them.
+    committing: Mutex<Option<Arc<Config>>>,
     /// What devices may reach besides the internet, in force per shared network.
     reach: Mutex<Vec<ActiveReach>>,
     /// Serializes `reconcile_reach`.
@@ -636,6 +692,11 @@ impl Hub {
                 flows: FlowControl::new(),
                 routing_error: Mutex::new(None),
                 access_error: Mutex::new(None),
+                cable_unwell: Mutex::new(None),
+                cable_leases_file: (!cfg!(test)).then(crate::paths::cable_leases_file),
+                cable_leases_saved: AtomicU64::new(u64::MAX),
+                settings_notice: Mutex::new(None),
+                committing: Mutex::new(None),
                 reach: Mutex::new(Vec::new()),
                 reach_ctl: tokio::sync::Mutex::new(()),
                 reach_error: Mutex::new(None),
@@ -763,16 +824,20 @@ impl Hub {
         let stopped = {
             let _guard = self.engine_ctl.lock().await;
             let mut engine = lock(&self.engine);
-            let stopped = engine.as_ref().is_some_and(|runtime| !runtime.engine.is_running());
-            if stopped {
+            // A capture that kept failing to take the devices' packets is
+            // as good as stopped: their packets go nowhere meanwhile.
+            let stopped = engine.as_ref().map(|runtime| (!runtime.engine.is_running(), runtime.steerer.is_broken()));
+            if stopped.is_some_and(|(dead, broken)| dead || broken) {
                 engine.take();
             }
             stopped
         };
-        if stopped {
-            warn!("the routing engine stopped by itself; starting it again");
-            self.reconcile_engine().await;
+        match stopped {
+            Some((true, _)) => warn!("the routing engine stopped by itself; starting it again"),
+            Some((false, true)) => warn!("taking the devices' packets kept failing; starting the routing engine again"),
+            _ => return,
         }
+        self.reconcile_engine().await;
     }
 
     async fn reconcile_engine(self: &Arc<Self>) {
@@ -816,7 +881,7 @@ impl Hub {
             };
             let dispatcher: Arc<dyn captun_engine::Dispatcher> =
                 Arc::new(crate::engine_glue::PolicyDispatcher::new(self));
-            let handle = captun_engine::run(device, dispatcher, self.meter.clone(), self.flows.clone());
+            let handle = captun_engine::run_with(device, dispatcher, self.meter.clone(), self.flows.clone(), engine_limits());
             *lock(&self.engine) = Some(EngineRuntime { engine: handle, steerer, steerings: Vec::new() });
             info!("routing engine started");
         }
@@ -1065,6 +1130,7 @@ impl Hub {
                 error: None,
                 captured_packets: runtime.steerer.captured_packets(),
                 dropped_packets: runtime.steerer.dropped_packets(),
+                full: runtime.engine.turned_away().full_within(FULL_SHOWN_FOR),
             },
             _ => RoutingStatus { state: RoutingState::Waiting, ..RoutingStatus::default() },
         }
@@ -1301,7 +1367,10 @@ impl Hub {
             Request::ListClients => Ok(Response::Clients(self.client_views())),
             Request::SetClientProfile(profile) => self.set_client_profile(profile).await.map(|()| Response::Ok),
             Request::ForgetClient { mac } => self.forget_client(mac).await.map(|()| Response::Ok),
-            Request::GetConfig => Ok(Response::Config(Box::new((*self.config()).clone()))),
+            Request::GetConfig => {
+                let saved = lock(&self.committing).clone().unwrap_or_else(|| self.config());
+                Ok(Response::Config(Box::new((*saved).clone())))
+            }
             Request::SetConfig(config) => self.set_config(*config).await.map(|()| Response::Ok),
             Request::ListInterfaces => Ok(Response::Interfaces(self.interfaces().await)),
             Request::TestEgress { id, target } => Ok(Response::EgressTest(self.test_egress(&id, target).await)),
@@ -1443,7 +1512,14 @@ impl Hub {
             web_access: self.web_door.standing().for_web(),
             proxy: self.proxy_status(),
             settings: self.settings_home(),
+            settings_notice: lock(&self.settings_notice).clone(),
         }
+    }
+
+    /// Tells the admin about the settings read at start (see
+    /// `ServiceStatus::settings_notice`).
+    pub(crate) fn set_settings_notice(&self, notice: Option<String>) {
+        *lock(&self.settings_notice) = notice;
     }
 
     pub(crate) fn status_from_backend(state: &BackendState, error: Option<String>) -> HotspotStatus {
@@ -1916,6 +1992,10 @@ impl Hub {
         let consented = |p: &ClientProfile| {
             p.tls_consent.is_some_and(|c| c.terms_version == config.tls_inspection.terms_version)
         };
+        // Every shown device's allowance at once: one look at the book, and
+        // each device's settings looked up once.
+        let shown: Vec<MacAddr> = presences.iter().map(|p| p.mac).chain(profiles.keys().copied()).collect();
+        let quotas = lock(&self.usage).quota_uses(&config, &shown, &chrono::Local, crate::usage::now_ms());
         let view = |mac: MacAddr, presence: Option<&Presence>| {
             let profile = profiles.get(&mac).copied();
             ClientView {
@@ -1926,7 +2006,7 @@ impl Hub {
                 alias: profile.and_then(|p| p.alias.clone()),
                 state: profile.map(|p| p.state).unwrap_or_default(),
                 over_limit: over_limit.contains(&mac),
-                quota: self.quota_use(&config, &mac),
+                quota: quotas.get(&mac).cloned(),
                 paused_until_ms: profile
                     .and_then(|p| p.paused_until_ms)
                     .filter(|until| i64::try_from(*until).is_ok_and(|until| until > crate::usage::now_ms())),
@@ -1970,6 +2050,9 @@ impl Hub {
             Some(path) => config.save(path).map_err(invalid_config)?,
             None => config.validate().map_err(invalid_config)?,
         }
+        // What was said about the settings read at start is past now.
+        self.set_settings_notice(None);
+        *lock(&self.committing) = Some(Arc::new(config.clone()));
         // Saved copies of lists the rules now name, read before anything is
         // swapped and off the async threads: one big list takes seconds.
         self.lists.load_missing(&config).await;
@@ -1997,6 +2080,7 @@ impl Hub {
             let held = lock(&self.over_limit);
             self.install_policy(&config, &held);
             write(&self.config, Arc::new(config));
+            *lock(&self.committing) = None;
         }
         // Only now: until the swap, a rebuild for the device limit still
         // compiles the rules before, with their lists.
@@ -2039,6 +2123,18 @@ impl Hub {
             self.commit(config).await?;
             hotspot_changed && running
         };
+        // Cable sharing started another way than the settings now ask for.
+        let cable = cable_plan(&self.config());
+        if lock(&self.access).as_ref().is_some_and(|session| session.plan != cable) {
+            info!("routing or DNS settings changed; starting cable sharing again");
+            let hub = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = hub.start_access_network().await {
+                    warn!("cable sharing could not start again: {}", e.message);
+                    *lock(&hub.access_error) = Some(e.message);
+                }
+            });
+        }
         if restart_hotspot {
             // A hotspot restart re-applies steerings itself; otherwise reconcile the
             // engine so a routing (or access-network) change takes effect now.
@@ -2500,8 +2596,15 @@ impl Hub {
         }
         // When transparent routing is on, the engine carries the traffic (per-client
         // egress/limits), so skip OS NAT to avoid NATing twice.
-        let engine_routed = config.network.transparent_routing && captun_platform::capture::supports_transparent_routing();
-        let effective_nat = settings.nat && !engine_routed;
+        let plan = cable_plan(&config);
+        let effective_nat = plan.nat;
+        // The devices' DNS server: the gateway where Captun answers there,
+        // else this computer's own (read off the async threads).
+        let dns = if plan.dns_on_gateway {
+            settings.gateway
+        } else {
+            tokio::task::spawn_blocking(captun_platform::system_dns_v4).await.unwrap_or(settings.gateway)
+        };
 
         {
             let _guard = self.access_ctl.lock().await;
@@ -2513,8 +2616,9 @@ impl Hub {
                 .find(|i| i.name.eq_ignore_ascii_case(&name) || i.system_name.eq_ignore_ascii_case(&name))
                 .ok_or_else(|| IpcError::new(ErrorCode::BadRequest, format!("network adapter {name:?} was not found")))?;
 
-            // Replace any running session (drops it: DHCP stops, OS changes revert).
-            lock(&self.access).take();
+            // Replace any running session (drops it: DHCP stops, OS changes
+            // revert), keeping its leases for the new one.
+            let carried = lock(&self.access).take().map(|session| session.dhcp.saved_leases());
 
             let setup = captun_platform::access::AccessSetup {
                 interface_index: iface.index,
@@ -2535,26 +2639,45 @@ impl Hub {
                 settings.dhcp_end,
                 u64::from(settings.lease_secs) * 1000,
             )));
-            let server_config = captun_dhcp::ServerConfig {
-                gateway: settings.gateway,
-                subnet_mask: settings.netmask(),
-                dns: settings.gateway,
+            // Devices keep the addresses they had (and stay known, not
+            // strangers sharing a little room) until they ask again: from the
+            // session just replaced, else from the last run's file.
+            let saved = match carried {
+                Some(saved) => Some(saved),
+                None => self.read_cable_leases().await,
             };
-            let dhcp = captun_dhcp::DhcpServer::start(socket, server_config, pool);
+            if let Some(saved) = saved {
+                let restored = lock(&pool).restore(&saved);
+                if restored > 0 {
+                    info!(devices = restored, "cable sharing's devices keep their addresses");
+                }
+            }
+            self.cable_leases_saved.store(u64::MAX, Ordering::Relaxed);
+            // A newcomer is never offered an address a device from before
+            // still uses, as the neighbor table shows (from memory, at once).
+            let hub = Arc::downgrade(self);
+            let in_use: captun_dhcp::InUse = Arc::new(move |ip, mac| {
+                hub.upgrade().and_then(|hub| hub.neighbor_at(IpAddr::V4(ip))).is_some_and(|seen| seen != MacAddr::new(mac))
+            });
+            let server_config = captun_dhcp::ServerConfig { gateway: settings.gateway, subnet_mask: settings.netmask(), dns };
+            let checks = captun_dhcp::Checks { admission: None, in_use: Some(in_use) };
+            let dhcp = captun_dhcp::DhcpServer::start_with(socket, server_config, pool, checks);
 
-            info!(interface = %iface.name, gateway = %settings.gateway, nat = effective_nat, routed = engine_routed, "access network up");
+            info!(interface = %iface.name, gateway = %settings.gateway, nat = effective_nat, %dns, "access network up");
             *lock(&self.access) = Some(AccessSession {
                 interface: iface.name,
+                index: iface.index,
+                started: Instant::now(),
                 gateway: settings.gateway,
                 network: settings.network(),
                 prefix_len: settings.prefix_len,
-                nat: effective_nat,
+                plan,
                 dhcp,
                 _net: net,
             });
         }
         // Its DHCP names the gateway as the devices' DNS: answer there.
-        let gateway = lock(&self.access).as_ref().map(|session| session.gateway);
+        let gateway = lock(&self.access).as_ref().filter(|session| session.plan.dns_on_gateway).map(|session| session.gateway);
         if let Some(gateway) = gateway {
             self.start_dns(DnsNet::Access, IpAddr::V4(gateway)).await;
         }
@@ -2562,6 +2685,105 @@ impl Hub {
         self.reconcile_engine().await;
         self.reconcile_reach().await;
         Ok(())
+    }
+
+    /// Starts cable sharing again when its adapter is no longer the one it
+    /// started on: a USB adapter unplugged and plugged in again comes back as
+    /// another adapter, without the gateway's address, and the DHCP server
+    /// tied to the old one hears nothing more. Looked at on every monitor
+    /// tick, from that tick's adapter list; a change must last a while, so an
+    /// address the system is still putting in place is not taken for one.
+    /// Not on Windows: an adapter keeps its index and its fixed address there
+    /// when plugged in again, and one whose cable is out may list no address
+    /// at all, which must not start cable sharing again every few seconds.
+    pub(crate) async fn check_cable_port(self: &Arc<Self>) {
+        const SETTLE: Duration = Duration::from_secs(15);
+        if cfg!(windows) {
+            return;
+        }
+        let session = lock(&self.access).as_ref().map(|s| (s.interface.clone(), s.index, s.gateway, s.started));
+        let Some((name, index, gateway, started)) = session else {
+            *lock(&self.cable_unwell) = None;
+            return;
+        };
+        if started.elapsed() < SETTLE {
+            return;
+        }
+        let adapters = captun_platform::iface::list_async().await;
+        let well = adapters.iter().any(|i| {
+            (i.name.eq_ignore_ascii_case(&name) || i.system_name.eq_ignore_ascii_case(&name)) && i.index == index && i.ipv4.contains(&gateway)
+        });
+        let told = {
+            let mut unwell = lock(&self.cable_unwell);
+            if well {
+                *unwell = None;
+                return;
+            }
+            let (since, told) = *unwell.get_or_insert((Instant::now(), false));
+            if since.elapsed() < SETTLE {
+                return;
+            }
+            // Tried now; the next try no sooner than a while from now.
+            *unwell = Some((Instant::now(), true));
+            told
+        };
+        if told {
+            debug!(interface = %name, "cable sharing's adapter is still not back as it was; trying again");
+        } else {
+            warn!(interface = %name, "cable sharing's adapter changed (unplugged and plugged in again?); starting cable sharing again");
+        }
+        if let Err(e) = self.start_access_network().await {
+            *lock(&self.access_error) = Some(e.message);
+        }
+    }
+
+    /// The cable leases the last run saved, if any can be read.
+    async fn read_cable_leases(&self) -> Option<captun_dhcp::SavedLeases> {
+        let file = self.cable_leases_file.clone()?;
+        let read = tokio::task::spawn_blocking(move || {
+            let text = match std::fs::read(&file) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => {
+                    warn!("cannot read {}: {e}", file.display());
+                    return None;
+                }
+            };
+            serde_json::from_slice(&text).map_err(|e| warn!("{} is damaged ({e}); cable devices ask for addresses afresh", file.display())).ok()
+        });
+        read.await.ok().flatten()
+    }
+
+    /// Saves cable sharing's leases when they changed since the last save
+    /// (on every monitor tick, and as the service stops), written whole
+    /// before they take the old file's place.
+    pub(crate) async fn save_cable_leases(&self) {
+        let Some(file) = self.cable_leases_file.clone() else { return };
+        let (revision, saved) = {
+            let access = lock(&self.access);
+            let Some(session) = access.as_ref() else { return };
+            let revision = session.dhcp.revision();
+            if revision == self.cable_leases_saved.load(Ordering::Relaxed) {
+                return;
+            }
+            (revision, session.dhcp.saved_leases())
+        };
+        let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let tmp = file.with_extension("json.tmp");
+            {
+                let mut out = std::fs::File::create(&tmp)?;
+                out.write_all(&serde_json::to_vec(&saved).map_err(std::io::Error::other)?)?;
+                out.sync_all()?;
+            }
+            std::fs::rename(&tmp, &file)
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => self.cable_leases_saved.store(revision, Ordering::Relaxed),
+            Ok(Err(e)) => warn!("cannot save cable sharing's leases: {e}"),
+            Err(_) => {}
+        }
     }
 
     pub(crate) async fn stop_access_network(self: &Arc<Self>) -> Result<(), IpcError> {
@@ -2608,7 +2830,7 @@ impl Hub {
                 interface: Some(session.interface.clone()),
                 gateway: Some(IpAddr::V4(session.gateway)),
                 leases: session.dhcp.leases().len(),
-                nat: session.nat,
+                nat: session.plan.nat,
                 error: None,
             },
             None => AccessNetworkStatus { error: lock(&self.access_error).clone(), ..AccessNetworkStatus::default() },

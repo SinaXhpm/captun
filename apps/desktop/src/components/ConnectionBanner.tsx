@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Info, TriangleAlert, X } from "lucide-react";
-import { useServiceCore } from "../service";
-import type { ConnectionStatus } from "../types";
+import { useServiceCore, useServiceStatus } from "../service";
+import type { ConnectionStatus, ServiceStatus } from "../types";
 
 interface Notice {
   /** Which notice, with its words: a new one shows even after an earlier was closed. */
@@ -19,7 +19,21 @@ interface Notice {
  * about settings that wait for the service. A stopped service by itself is
  * normal (nothing is shared yet) and says nothing.
  */
-function noticeOf(connection: ConnectionStatus): Notice | null {
+function noticeOf(connection: ConnectionStatus, status: ServiceStatus | null): Notice | null {
+  // The service's own settings file, on a computer where it keeps them.
+  if (connection.connected && status?.settings_notice) {
+    return {
+      key: `service-settings:${status.settings_notice}`,
+      tone: "warn",
+      alert: true,
+      body: (
+        <>
+          <strong>About the saved settings</strong>
+          <span>{status.settings_notice}</span>
+        </>
+      ),
+    };
+  }
   if (connection.settings_notice) {
     return {
       key: `settings:${connection.settings_notice}`,
@@ -70,8 +84,9 @@ function noticeOf(connection: ConnectionStatus): Notice | null {
  */
 export function ConnectionBanner() {
   const { connection } = useServiceCore();
+  const status = useServiceStatus();
   const [closed, setClosed] = useState<string | null>(null);
-  const notice = connection ? noticeOf(connection) : null;
+  const notice = connection ? noticeOf(connection, status) : null;
 
   useEffect(() => {
     if (!notice || notice.tone !== "info") return;

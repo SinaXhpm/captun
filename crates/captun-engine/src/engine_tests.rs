@@ -43,7 +43,8 @@ use crate::{
     EngineHandle,
     control::FlowControl,
     dispatch::{Dispatcher, FlowAction, FlowRequest, Forward, SourceKey},
-    engine::{run, start},
+    engine::{run, run_with, start},
+    limits::EngineLimits,
     meter::TrafficMeter,
     packet::{self, Packet},
     tcp::{Clock, MAX_UNLISTED_OPENING, Queues},
@@ -106,13 +107,19 @@ impl Link {
 
     /// An engine that asks `dispatcher` about every flow.
     fn with(dispatcher: Arc<dyn Dispatcher>, stacks: Option<usize>) -> Self {
+        Self::limited(dispatcher, stacks, None)
+    }
+
+    /// The same, holding what `limits` say, or as much as [`run`] lets it.
+    fn limited(dispatcher: Arc<dyn Dispatcher>, stacks: Option<usize>, limits: Option<EngineLimits>) -> Self {
         let (to_engine, engine_rx) = mpsc::unbounded_channel();
         let (engine_tx, from_engine) = mpsc::unbounded_channel();
         let end = EngineEnd { rx: engine_rx, tx: engine_tx };
         let (meter, control) = (Arc::new(TrafficMeter::new()), FlowControl::new());
-        let (engine, stacks) = match stacks {
-            Some(stacks) => start(end, dispatcher, meter, control.clone(), stacks),
-            None => (run(end, dispatcher, meter, control.clone()), Vec::new()),
+        let (engine, stacks) = match (stacks, limits) {
+            (Some(stacks), limits) => start(end, dispatcher, meter, control.clone(), limits.unwrap_or_default(), stacks),
+            (None, Some(limits)) => (run_with(end, dispatcher, meter, control.clone(), limits), Vec::new()),
+            (None, None) => (run(end, dispatcher, meter, control.clone()), Vec::new()),
         };
         Self { to_engine, from_engine, engine, stacks, control }
     }
@@ -888,6 +895,35 @@ async fn a_devices_connection_cap_holds_across_stacks() {
         device.reset(i);
     }
     tokio::time::timeout(Duration::from_secs(10), device.open(256..260)).await.expect("no slot came back");
+}
+
+/// Connections and flows refused for want of room are counted by why, and
+/// the engine's handle tells. Limits set when the engine starts hold.
+#[tokio::test]
+async fn the_engine_counts_what_it_turned_away() {
+    let limits = EngineLimits { tcp_per_device: 4, udp_per_device: 4, ..EngineLimits::default() };
+    let first = Ipv4Addr::new(10, 0, 1, 1);
+    let ends = (0..6).map(|i| SocketAddrV4::new(first, 20_000 + i)).collect();
+    let link = Link::limited(Arc::new(Fixed(forward_quiet(Arc::default()))), None, Some(limits));
+    let mut device = RawDevice::new(link, ends);
+    device.open(0..4).await;
+    // Every handshake has been counted out.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(device.handshake(&[4, 5]).await.len(), 2, "a device opened more than its 4 connections");
+    assert_eq!(device.link.engine.turned_away().tcp_device_full, 2);
+
+    // Six flows, refused by the outbound but holding their slots a while.
+    for port in 0..6 {
+        let (from, to) = (SocketAddr::from((first, 30_000 + port)), SocketAddr::from((SERVERS, 443)));
+        for packet in packet::udp_datagram(from, to, b"x", 1, 1500) {
+            device.send(packet);
+        }
+    }
+    let engine = &device.link.engine;
+    wait_for("the flows past the device's 4 were not counted", || engine.turned_away().udp_device_full == 2).await;
+    let seen = engine.turned_away();
+    assert_eq!((seen.tcp_full, seen.tcp_opening_full, seen.udp_full, seen.tcp_device_full), (0, 0, 0, 2));
+    assert!(seen.last.is_some() && seen.last_full.is_none(), "one device's were taken for everyone's");
 }
 
 /// The device the listing dispatchers below know.

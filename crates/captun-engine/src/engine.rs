@@ -24,6 +24,7 @@ use crate::{
     control::FlowControl,
     dispatch::{Dispatcher, SourceKey},
     flow::{UdpRelays, is_dial_error, serve_tcp, serve_udp},
+    limits::{EngineLimits, TurnAways, TurnedAway},
     meter::TrafficMeter,
     packet::{self, Packet},
     shard::{self, Picker, Segment, TraceBudget},
@@ -42,11 +43,20 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> PacketDevice for T {}
 #[derive(Debug)]
 pub struct EngineHandle {
     task: JoinHandle<()>,
+    turned_away: Arc<TurnAways>,
 }
 
 impl EngineHandle {
     pub fn is_running(&self) -> bool {
         !self.task.is_finished()
+    }
+
+    /// What it turned away for want of room since it started, by reason:
+    /// the packet engine's connections and flows, or a proxy inbound's
+    /// connections. Each reason is also said in the log, once a minute at
+    /// most.
+    pub fn turned_away(&self) -> TurnedAway {
+        self.turned_away.snapshot()
     }
 
     /// Stops it and waits until it has, so that what it held (a port it
@@ -57,10 +67,11 @@ impl EngineHandle {
         let _ = (&mut self.task).await;
     }
 
-    /// Spawns `future` as the engine's task; dropping the handle aborts it.
-    /// Shared by the packet engine and the proxy inbound.
-    pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) -> Self {
-        Self { task: tokio::spawn(future) }
+    /// Spawns `future` as the engine's task, which counts what it turns
+    /// away in `turned_away`; dropping the handle aborts it. Shared by the
+    /// packet engine and the proxy inbound.
+    pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static, turned_away: Arc<TurnAways>) -> Self {
+        Self { task: tokio::spawn(future), turned_away }
     }
 }
 
@@ -95,14 +106,27 @@ const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// classified by `dispatcher` and relayed through the chosen egress, with its
 /// traffic recorded in `meter`. `control` ends open flows when settings
 /// change, every one or one device's, and has them checked against the rules
-/// again.
+/// again. It holds as many connections and flows as the default
+/// [`EngineLimits`].
 pub fn run<D: PacketDevice>(
     device: D,
     dispatcher: Arc<dyn Dispatcher>,
     meter: Arc<TrafficMeter>,
     control: FlowControl,
 ) -> EngineHandle {
-    start(device, dispatcher, meter, control, stack_count()).0
+    run_with(device, dispatcher, meter, control, EngineLimits::default())
+}
+
+/// [`run`], holding as many connections and flows as `limits` say (see
+/// [`EngineLimits::scaled`]).
+pub fn run_with<D: PacketDevice>(
+    device: D,
+    dispatcher: Arc<dyn Dispatcher>,
+    meter: Arc<TrafficMeter>,
+    control: FlowControl,
+    limits: EngineLimits,
+) -> EngineHandle {
+    start(device, dispatcher, meter, control, limits, stack_count()).0
 }
 
 /// How many TCP stacks to run: one per processor, up to [`MAX_STACKS`].
@@ -119,13 +143,15 @@ pub(crate) fn start<D: PacketDevice>(
     dispatcher: Arc<dyn Dispatcher>,
     meter: Arc<TrafficMeter>,
     control: FlowControl,
+    limits: EngineLimits,
     stacks: usize,
 ) -> (EngineHandle, Vec<AbortHandle>) {
-    info!("routing engine started");
+    info!(tcp = limits.tcp, udp = limits.udp, per_device = limits.tcp_per_device, "routing engine started");
     let tally = Arc::new(Tally::default());
     let flows = Flows { dispatcher, meter, control, udp: tally.udp.clone() };
     let (reader, writer) = tokio::io::split(device);
-    let slots = Arc::new(Slots::default());
+    let turned_away = Arc::new(TurnAways::default());
+    let slots = Arc::new(Slots::new(limits, turned_away.clone()));
     let budget = Arc::new(TraceBudget::default());
     let (to_writer, from_stacks) = mpsc::channel(WRITE_QUEUE);
     let (replies, outgoing) = mpsc::channel(REPLY_QUEUE);
@@ -140,8 +166,9 @@ pub(crate) fn start<D: PacketDevice>(
     }
     drop(to_writer);
     tasks.spawn(write(writer, from_stacks, outgoing, tally.clone()));
-    tasks.spawn(read(reader, inboxes, UdpTable::new(replies, MTU), flows, tally, slots));
-    (EngineHandle::spawn(supervise(tasks)), stack_tasks)
+    let udp = UdpTable::with_limits(replies, MTU, limits, turned_away.clone());
+    tasks.spawn(read(reader, inboxes, udp, flows, tally, slots));
+    (EngineHandle::spawn(supervise(tasks), turned_away), stack_tasks)
 }
 
 /// Waits for any of the engine's tasks to end, then stops the others: the

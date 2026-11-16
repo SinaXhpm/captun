@@ -141,6 +141,15 @@ impl Steerer {
         #[cfg(not(windows))]
         None
     }
+
+    /// Whether the capture has stopped taking packets for good (Windows: a
+    /// capture thread kept failing), so the engine must be started again.
+    pub fn is_broken(&self) -> bool {
+        #[cfg(windows)]
+        return self.divert.is_broken();
+        #[cfg(not(windows))]
+        false
+    }
 }
 
 /// Keeps one network steered into the engine; dropping it reverts that.
@@ -156,7 +165,7 @@ pub struct SteeringGuard {
 impl Drop for SteeringGuard {
     fn drop(&mut self) {
         for (program, args) in &self.cleanup {
-            match std::process::Command::new(program).args(args).output() {
+            match crate::tools::output(std::process::Command::new(program).args(args)) {
                 Ok(out) if !out.status.success() => tracing::warn!(
                     "steering cleanup `{program} {}` failed: {}",
                     args.join(" "),
@@ -272,15 +281,13 @@ mod linux {
     /// Runs commands whose failure only means there was nothing to remove.
     fn run_quietly(commands: &[Argv]) {
         for (program, args) in commands {
-            let _ = std::process::Command::new(program).args(args).output();
+            let _ = crate::tools::output(std::process::Command::new(program).args(args));
         }
     }
 
     fn run_all(commands: Vec<Argv>) -> Result<(), CaptureError> {
         for (program, args) in commands {
-            let output = std::process::Command::new(&program)
-                .args(&args)
-                .output()
+            let output = crate::tools::output(std::process::Command::new(&program).args(&args))
                 .map_err(|e| CaptureError::Steering(format!("cannot run {program}: {e}")))?;
             if !output.status.success() {
                 return Err(CaptureError::Steering(format!(

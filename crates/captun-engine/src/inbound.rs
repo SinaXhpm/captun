@@ -50,6 +50,7 @@ use crate::{
     dispatch::Dispatcher,
     engine::EngineHandle,
     flow::serve_tcp,
+    limits::{Full, TurnAways},
     meter::TrafficMeter,
 };
 
@@ -69,6 +70,14 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
 const LINGER: Duration = Duration::from_millis(500);
 /// The pause after a connection could not be taken.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
+/// How long a connection may be quiet before the system asks whether the
+/// client is still there, and how often it asks again; Linux and macOS give
+/// up after [`KEEPALIVE_PROBES`] unanswered, Windows after ten. A client that
+/// went away while both sides were quiet then gives its place back.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(not(windows))]
+const KEEPALIVE_PROBES: u32 = 3;
 
 /// Which proxy handshakes the inbound accepts. Both are on by default; the
 /// first byte of a connection tells them apart (`0x05` is SOCKS5).
@@ -149,9 +158,15 @@ pub struct InboundConfig {
     /// it up wherever the flow comes out.
     pub resolve: Option<Resolve>,
     /// The most connections served at once; more are closed as they come.
+    /// Each holds two sockets, so twice this many open files.
     pub max_connections: usize,
     /// The most of them from one address.
     pub max_per_address: usize,
+    /// Of them, the most at once that have not said yet where they go, and
+    /// the most of those from one address, so clients that connect and say
+    /// nothing cannot hold every place.
+    pub max_handshakes: usize,
+    pub max_handshakes_per_address: usize,
     /// How long a connection gets to say where it wants to go.
     pub handshake_timeout: Duration,
 }
@@ -166,6 +181,8 @@ impl std::fmt::Debug for InboundConfig {
             .field("resolve", &self.resolve.is_some())
             .field("max_connections", &self.max_connections)
             .field("max_per_address", &self.max_per_address)
+            .field("max_handshakes", &self.max_handshakes)
+            .field("max_handshakes_per_address", &self.max_handshakes_per_address)
             .field("handshake_timeout", &self.handshake_timeout)
             .finish()
     }
@@ -175,25 +192,31 @@ impl InboundConfig {
     /// An inbound whose every flow is the device's at `client_ip` (its
     /// stand-in address), with no name or password asked.
     pub fn new(client_ip: IpAddr) -> Self {
-        Self::of(InboundClient::One(client_ip), 1024, 1024)
+        Self::of(InboundClient::One(client_ip), (1024, 1024), (256, 256))
     }
 
     /// An inbound for a network: each flow is the device's at the address
-    /// it came from, and no one address can take every connection.
+    /// it came from, and no one address can take every connection. Its
+    /// 4096 connections hold 8192 open files at most, which the service's
+    /// raised limit leaves room for beside the engine's.
     pub fn for_network() -> Self {
-        Self::of(InboundClient::Peer, 2048, 512)
+        Self::of(InboundClient::Peer, (4096, 512), (256, 32))
     }
 
-    fn of(client: InboundClient, max_connections: usize, max_per_address: usize) -> Self {
+    /// Connections in all and per address, and of them, handshakes.
+    fn of(client: InboundClient, connections: (usize, usize), handshakes: (usize, usize)) -> Self {
         Self {
             client,
             protocols: InboundProtocols::default(),
             login: None,
             accepts: None,
             resolve: None,
-            max_connections,
-            max_per_address,
-            handshake_timeout: Duration::from_secs(30),
+            max_connections: connections.0,
+            max_per_address: connections.1,
+            max_handshakes: handshakes.0,
+            max_handshakes_per_address: handshakes.1,
+            // A proxy client says where it goes as soon as it connects.
+            handshake_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -202,37 +225,66 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// How many connections each address has open.
+/// How many connections are open, from each address and in all; or of
+/// them, how many are still in their handshake.
 #[derive(Debug, Default)]
-struct Open(Mutex<HashMap<IpAddr, usize>>);
+struct Open(Mutex<OpenBooks>);
 
-/// One connection's place among its address's, given back when dropped.
+#[derive(Debug, Default)]
+struct OpenBooks {
+    by_address: HashMap<IpAddr, usize>,
+    all: usize,
+}
+
+/// One connection's place, given back when dropped.
 struct Place {
     open: Arc<Open>,
     from: IpAddr,
 }
 
+/// Which limit left no place for a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoPlace {
+    All,
+    Address,
+}
+
 impl Open {
-    /// A place for one more connection from `from`, unless it has `most`.
-    fn take(self: &Arc<Self>, from: IpAddr, most: usize) -> Option<Place> {
-        let mut open = locked(&self.0);
-        let count = open.get(&from).copied().unwrap_or(0);
-        if count >= most {
-            return None;
+    /// A place for one more connection from `from`, unless that address has
+    /// `per_address` already, or all of them `all`.
+    fn take(self: &Arc<Self>, from: IpAddr, per_address: usize, all: usize) -> Result<Place, NoPlace> {
+        let mut books = locked(&self.0);
+        if books.all >= all {
+            return Err(NoPlace::All);
         }
-        open.insert(from, count + 1);
-        Some(Place { open: self.clone(), from })
+        let count = books.by_address.get(&from).copied().unwrap_or(0);
+        if count >= per_address {
+            return Err(NoPlace::Address);
+        }
+        books.by_address.insert(from, count + 1);
+        books.all += 1;
+        Ok(Place { open: self.clone(), from })
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut open = locked(&self.open.0);
-        match open.get_mut(&self.from) {
+        let mut books = locked(&self.open.0);
+        books.all = books.all.saturating_sub(1);
+        match books.by_address.get_mut(&self.from) {
             Some(count) if *count > 1 => *count -= 1,
-            _ => drop(open.remove(&self.from)),
+            _ => drop(books.by_address.remove(&self.from)),
         }
     }
+}
+
+/// Asks the system to check on a connection that stays quiet (see
+/// [`KEEPALIVE_IDLE`]).
+fn keep_alive(stream: &TcpStream) -> io::Result<()> {
+    let keepalive = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE).with_interval(KEEPALIVE_INTERVAL);
+    #[cfg(not(windows))]
+    let keepalive = keepalive.with_retries(KEEPALIVE_PROBES);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
 /// Wrong names and passwords, by where they came from: after
@@ -293,7 +345,8 @@ pub fn serve_inbound(
     meter: Arc<TrafficMeter>,
     control: FlowControl,
 ) -> EngineHandle {
-    EngineHandle::spawn(accept_loop(listener, config, dispatcher, meter, control))
+    let turned_away = Arc::new(TurnAways::default());
+    EngineHandle::spawn(accept_loop(listener, config, dispatcher, meter, control, turned_away.clone()), turned_away)
 }
 
 async fn accept_loop(
@@ -302,10 +355,12 @@ async fn accept_loop(
     dispatcher: Arc<dyn Dispatcher>,
     meter: Arc<TrafficMeter>,
     control: FlowControl,
+    turned_away: Arc<TurnAways>,
 ) {
     info!(client = ?config.client, login = config.login.is_some(), "proxy inbound started");
     let config = Arc::new(config);
-    let (open, wrong) = (Arc::new(Open::default()), Arc::new(WrongTries::default()));
+    let (open, handshakes) = (Arc::new(Open::default()), Arc::new(Open::default()));
+    let wrong = Arc::new(WrongTries::default());
     // Dropped with this task, which ends every connection with it.
     let mut connections = JoinSet::new();
     let mut failing = false;
@@ -335,29 +390,51 @@ async fn accept_loop(
             debug!(%peer, "proxy inbound: turned away, not an address it answers");
             continue;
         }
-        if connections.len() >= config.max_connections {
-            debug!(%peer, "proxy inbound: turned away, too many connections at once");
-            continue;
-        }
-        let Some(place) = open.take(from, config.max_per_address) else {
-            debug!(%peer, "proxy inbound: turned away, too many connections from its address at once");
-            continue;
+        // Turned away for want of room: closed unread, counted, and said
+        // in the log once a minute at most.
+        let place = match open.take(from, config.max_per_address, config.max_connections) {
+            Ok(place) => place,
+            Err(NoPlace::All) => {
+                turned_away.note(Full::Proxy, &config.max_connections);
+                continue;
+            }
+            Err(NoPlace::Address) => {
+                turned_away.note(Full::ProxyAddress, &from);
+                continue;
+            }
+        };
+        let unfinished = match handshakes.take(from, config.max_handshakes_per_address, config.max_handshakes) {
+            Ok(place) => place,
+            Err(NoPlace::All) => {
+                turned_away.note(Full::ProxyHandshakes, &config.max_handshakes);
+                continue;
+            }
+            Err(NoPlace::Address) => {
+                turned_away.note(Full::ProxyAddressHandshakes, &from);
+                continue;
+            }
         };
         // What it relays is mostly small and waited for.
         let _ = stream.set_nodelay(true);
+        if let Err(e) = keep_alive(&stream) {
+            debug!(%peer, "proxy inbound: the system does not check on quiet connections: {e}");
+        }
         let (config, dispatcher, meter, wrong) = (config.clone(), dispatcher.clone(), meter.clone(), wrong.clone());
         // Taken as the connection is accepted, as the packet engine does for
         // its flows: resets and rechecks from now on reach it.
         let watch = control.watch();
         connections.spawn(async move {
             let _place = place;
-            if let Err(e) = handle_conn(stream, from, &config, dispatcher, meter, watch, &wrong).await {
+            if let Err(e) = handle_conn(stream, from, &config, dispatcher, meter, watch, &wrong, unfinished).await {
                 debug!(%peer, "proxy inbound connection ended: {e}");
             }
         });
     }
 }
 
+/// Serves one accepted connection; `unfinished` is its place among those
+/// that have not said yet where they go.
+#[allow(clippy::too_many_arguments)]
 async fn handle_conn(
     mut stream: TcpStream,
     from: IpAddr,
@@ -366,9 +443,11 @@ async fn handle_conn(
     meter: Arc<TrafficMeter>,
     mut watch: FlowWatch,
     wrong: &WrongTries,
+    unfinished: Place,
 ) -> io::Result<()> {
     let asking = tokio::time::timeout(config.handshake_timeout, handshake(&mut stream, from, config, wrong));
     let asked = watch.until_reset(asking).await?.map_err(|_| timed_out("no proxy request in time"))??;
+    drop(unfinished);
     let Some(Request { destination, replay, reply }) = asked else {
         return Ok(());
     };
@@ -1324,7 +1403,7 @@ mod tests {
         let echo = tcp_echo().await;
         let mut config = InboundConfig::for_network();
         config.max_per_address = 2;
-        let (inbound, _dispatcher, _handle) = start(config).await;
+        let (inbound, _dispatcher, handle) = start(config).await;
         let first = tunnel(inbound, echo).await;
         let _second = tunnel(inbound, echo).await;
         let mut third = TcpStream::connect(inbound).await.unwrap();
@@ -1333,6 +1412,10 @@ mod tests {
         drop(first);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let _third = tunnel(inbound, echo).await;
+        // Counted, and not as the server being full.
+        let seen = handle.turned_away();
+        assert_eq!((seen.proxy_address_full, seen.total()), (1, 1));
+        assert!(!seen.full_within(Duration::from_secs(60)));
     }
 
     #[tokio::test]
@@ -1340,10 +1423,71 @@ mod tests {
         let echo = tcp_echo().await;
         let mut config = InboundConfig::for_network();
         config.max_connections = 1;
-        let (inbound, _dispatcher, _handle) = start(config).await;
-        let _first = tunnel(inbound, echo).await;
+        let (inbound, _dispatcher, handle) = start(config).await;
+        let first = tunnel(inbound, echo).await;
         let mut second = TcpStream::connect(inbound).await.unwrap();
         assert!(closed(&mut second).await, "a second connection was served");
+        // The server is full, and says so.
+        let seen = handle.turned_away();
+        assert_eq!((seen.proxy_full, seen.total()), (1, 1));
+        assert!(seen.full_within(Duration::from_secs(60)));
+        // Until a connection ends.
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _second = tunnel(inbound, echo).await;
+    }
+
+    /// Connections that say nothing hold places of their own, so they
+    /// cannot keep out those that do: one address's, and all of them.
+    #[tokio::test]
+    async fn connections_that_say_nothing_yet_have_a_cap_of_their_own() {
+        let echo = tcp_echo().await;
+        for (per_address, all) in [(2, 256), (32, 2)] {
+            let mut config = InboundConfig::for_network();
+            (config.max_handshakes_per_address, config.max_handshakes) = (per_address, all);
+            let (inbound, _dispatcher, handle) = start(config).await;
+            let mut quiet = [TcpStream::connect(inbound).await.unwrap(), TcpStream::connect(inbound).await.unwrap()];
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut third = TcpStream::connect(inbound).await.unwrap();
+            assert!(closed(&mut third).await, "a third connection saying nothing was taken");
+
+            // Once one of them says where it goes, there is room again,
+            // and what it asked for is served.
+            quiet[0].write_all(format!("CONNECT {echo} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+            assert!(answer_head(&mut quiet[0]).await.starts_with("HTTP/1.1 200"));
+            round_trip(&mut quiet[0]).await;
+            let _fourth = tunnel(inbound, echo).await;
+
+            let seen = handle.turned_away();
+            let counted = if all == 2 { seen.proxy_handshakes_full } else { seen.proxy_address_handshakes_full };
+            assert_eq!((counted, seen.total()), (1, 1), "{seen:?}");
+            assert_eq!(seen.full_within(Duration::from_secs(60)), all == 2);
+        }
+    }
+
+    #[test]
+    fn a_network_inbound_serves_4096_connections_and_waits_10_s_for_a_request() {
+        let config = InboundConfig::for_network();
+        assert_eq!((config.max_connections, config.max_per_address), (4096, 512));
+        assert_eq!((config.max_handshakes, config.max_handshakes_per_address), (256, 32));
+        assert_eq!(config.handshake_timeout, Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn the_system_checks_on_quiet_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        let socket = socket2::SockRef::from(&accepted);
+        assert!(!socket.keepalive().unwrap());
+        keep_alive(&accepted).unwrap();
+        assert!(socket.keepalive().unwrap());
+        #[cfg(not(windows))]
+        {
+            assert_eq!(socket.keepalive_time().unwrap(), KEEPALIVE_IDLE);
+            assert_eq!(socket.keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
+            assert_eq!(socket.keepalive_retries().unwrap(), KEEPALIVE_PROBES);
+        }
     }
 
     #[tokio::test]

@@ -20,8 +20,11 @@ mod macos;
 #[cfg(any(windows, target_os = "linux"))]
 mod own_net;
 mod parse;
+#[cfg(any(target_os = "linux", test))]
+mod proc_sys;
 pub mod reach;
 mod refresh;
+mod resources;
 pub mod tether_net;
 mod tools;
 pub mod trust;
@@ -33,6 +36,8 @@ mod windows;
 pub use hotspot::{
     BackendState, HotspotBackend, HotspotError, HotspotSupport, PlatformNotes, StartOptions, Unsupported, hotspot_support,
 };
+pub use iface::system_dns_v4;
+pub use resources::{raise_open_file_limit, usable_memory_bytes};
 
 /// The hotspot backend for the platform this binary was built for: the OS's
 /// own hotspot first, then a way Captun runs the network for itself, so any

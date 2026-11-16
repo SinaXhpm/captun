@@ -433,7 +433,10 @@ impl Hub {
     pub(crate) fn proxy_status(&self) -> ProxyStatus {
         let Some(listen) = Listen::wanted(&self.config().proxy) else { return ProxyStatus::default() };
         let proxy = &self.proxy;
-        let running = lock(&proxy.running).as_ref().is_some_and(|runs| runs.listen == listen && runs.inbound.is_running());
+        let (running, full) = lock(&proxy.running)
+            .as_ref()
+            .filter(|runs| runs.listen == listen && runs.inbound.is_running())
+            .map_or((false, false), |runs| (true, runs.inbound.turned_away().full_within(crate::hub::FULL_SHOWN_FOR)));
         let failure = lock(&proxy.failed).as_ref().filter(|failed| failed.listen == listen).map(|failed| failed.why.clone());
         let (state, error) = match (running, failure, proxy.door.standing()) {
             (true, ..) => (ProxyState::Running, None),
@@ -449,6 +452,7 @@ impl Hub {
             error,
             addresses: lock(&proxy.addresses).clone(),
             devices: lock(&proxy.clients).online,
+            full,
         }
     }
 

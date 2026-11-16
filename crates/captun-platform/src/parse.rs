@@ -189,9 +189,41 @@ pub(crate) fn nmcli_fields(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Why NetworkManager cannot host the hotspot, from what nmcli said when it
+/// failed, when it means "not this way" (so hostapd is tried) rather than a
+/// real failure: it is not running, or it does not manage the adapter
+/// ("unmanaged", "not available").
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn nmcli_unavailable(stderr: &str) -> Option<&'static str> {
+    let said = stderr.to_ascii_lowercase();
+    if said.contains("networkmanager is not running") {
+        Some("NetworkManager is not running")
+    } else if said.contains("unmanaged") || said.contains("not available") {
+        Some("NetworkManager does not manage this Wi-Fi adapter")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_adapter_networkmanager_leaves_alone_falls_back_to_hostapd() {
+        for said in [
+            "Error: NetworkManager is not running.",
+            "Error: Connection activation failed: No suitable device found for this connection (device wlan1 not available because device is strictly unmanaged).",
+            "Error: device 'wlan1' is unmanaged",
+            "Error: Connection activation failed: Device is not available",
+        ] {
+            assert!(nmcli_unavailable(said).is_some(), "{said}");
+        }
+        assert_eq!(nmcli_unavailable("Error: NetworkManager is not running."), Some("NetworkManager is not running"));
+        // A real failure stays one.
+        assert_eq!(nmcli_unavailable("Error: Connection activation failed: Secrets were required, but not provided"), None);
+        assert_eq!(nmcli_unavailable(""), None);
+    }
 
     #[test]
     fn bootpd_leases_parse_and_pad_hardware_addresses() {

@@ -25,19 +25,22 @@ use tokio::{
 use crate::{
     dispatch::SourceKey,
     flow::{ClientSide, Refusal},
+    limits::{Budget, EngineLimits, Full, TurnAways},
     packet::{self, Tuple},
 };
 
-/// Flows kept at most, and per device, so no device can take every slot.
-const MAX_FLOWS: usize = 4096;
-const MAX_FLOWS_PER_DEVICE: usize = 256;
+/// Flows kept at most, and per device, by default (see [`EngineLimits`]), so
+/// no device can take every slot.
+pub(crate) const MAX_FLOWS: usize = 4096;
+pub(crate) const MAX_FLOWS_PER_DEVICE: usize = 256;
 /// What all the addresses no listed device holds share, made-up ones among
 /// them: room for a new device's first flows, which open before the device
 /// list has it, and too little to crowd out the listed devices.
 const MAX_UNLISTED_FLOWS: usize = 64;
 /// Name lookups past those caps, in a reserve of their own, so neither a full
-/// table nor a device's other flows stop its lookups.
-const DNS_RESERVE: usize = 512;
+/// table nor a device's other flows stop its lookups. The reserve's size is
+/// one of the [`EngineLimits`]; a device's share of it is not.
+pub(crate) const DNS_RESERVE: usize = 512;
 const DNS_RESERVE_PER_DEVICE: usize = 16;
 pub(crate) const DNS_PORT: u16 = 53;
 /// What may wait for a flow's relay; more is dropped, as on a congested link.
@@ -74,6 +77,9 @@ pub(crate) struct UdpTable {
     /// Where the flows' packets for devices go, to be written to the device.
     replies: mpsc::Sender<Vec<u8>>,
     mtu: usize,
+    limits: EngineLimits,
+    /// Where flows refused for want of room are counted.
+    turned_away: Arc<TurnAways>,
 }
 
 /// A flow in the table: its relay's queue, and the budget it draws on.
@@ -140,16 +146,29 @@ impl Waiting {
     }
 }
 
-/// A budget's cap on flows in the table.
-fn cap(key: SourceKey) -> usize {
+/// A budget's cap on flows in the table, under `limits`.
+fn cap(limits: &EngineLimits, key: SourceKey) -> usize {
     match key {
         SourceKey::Unlisted => MAX_UNLISTED_FLOWS,
-        SourceKey::Device(_) | SourceKey::Address(_) => MAX_FLOWS_PER_DEVICE,
+        SourceKey::Device(_) | SourceKey::Address(_) => limits.udp_per_device,
     }
 }
 
 impl UdpTable {
+    /// A table with the default limits.
+    #[cfg(test)]
     pub(crate) fn new(replies: mpsc::Sender<Vec<u8>>, mtu: usize) -> Self {
+        Self::with_limits(replies, mtu, EngineLimits::default(), Arc::default())
+    }
+
+    /// A table with the engine's `limits`, counting the flows refused for
+    /// want of room in `turned_away`.
+    pub(crate) fn with_limits(
+        replies: mpsc::Sender<Vec<u8>>,
+        mtu: usize,
+        limits: EngineLimits,
+        turned_away: Arc<TurnAways>,
+    ) -> Self {
         Self {
             flows: HashMap::new(),
             counts: HashMap::new(),
@@ -158,6 +177,8 @@ impl UdpTable {
             dropped: 0,
             replies,
             mtu,
+            limits,
+            turned_away,
         }
     }
 
@@ -199,21 +220,24 @@ impl UdpTable {
                 flow.waiting.clear();
             }
         }
-        let table_full = self.flows.len().saturating_sub(self.reserved) >= MAX_FLOWS;
-        let no_reserve = tuple.1.port() != DNS_PORT || self.reserved >= DNS_RESERVE;
+        let table_full = self.flows.len().saturating_sub(self.reserved) >= self.limits.udp;
+        let no_reserve = tuple.1.port() != DNS_PORT || self.reserved >= self.limits.dns_reserve;
         // No room, whoever sent it.
         if table_full && no_reserve {
+            self.turned_away.note(Full::Udp, &self.limits.udp);
             return None;
         }
         let key = key();
         let (flows, in_reserve, budget) = self.counts.get(&key).map_or((0, 0, None), |count| {
             (count.flows, count.reserved, Some(count.queued.clone()))
         });
-        let reserved = if !table_full && flows < cap(key) {
+        let reserved = if !table_full && flows < cap(&self.limits, key) {
             false
         } else if !no_reserve && in_reserve < DNS_RESERVE_PER_DEVICE {
             true
         } else {
+            // The table has room, or the reserve does: the device has none.
+            self.turned_away.note(Full::UdpDevice, &Budget(key));
             return None;
         };
         let waiting = Arc::new(Waiting::new(budget.unwrap_or_default(), self.queued.clone()));
@@ -242,7 +266,7 @@ impl UdpTable {
     /// first flows of a new device stop holding the pool every unlisted
     /// address shares. Lookups in the reserve end within seconds; they stay.
     pub(crate) fn sweep(&mut self, mut key: impl FnMut(IpAddr) -> SourceKey) {
-        let Self { flows, counts, reserved, .. } = self;
+        let Self { flows, counts, reserved, limits, .. } = self;
         flows.retain(|tuple, flow| {
             if flow.datagrams.is_closed() {
                 count_out(counts, reserved, flow);
@@ -251,7 +275,7 @@ impl UdpTable {
             }
             if flow.key == SourceKey::Unlisted && !flow.reserved {
                 let listed = key(tuple.0.ip());
-                if listed != SourceKey::Unlisted && counts.get(&listed).is_none_or(|count| count.flows < cap(listed)) {
+                if listed != SourceKey::Unlisted && counts.get(&listed).is_none_or(|count| count.flows < cap(limits, listed)) {
                     count_out(counts, reserved, flow);
                     flow.key = listed;
                     counts.entry(listed).or_default().flows += 1;
@@ -555,6 +579,34 @@ mod tests {
         drop(reserve.pop());
         table.sweep(SourceKey::Address);
         assert!(table.receive(flow(49, 0, DNS_PORT), b"x", || device(49)).is_some());
+    }
+
+    #[tokio::test]
+    async fn every_refused_flow_is_counted_by_why() {
+        let limits = EngineLimits { udp: 6, udp_per_device: 4, dns_reserve: 1, ..EngineLimits::default() };
+        let turned_away = Arc::new(TurnAways::default());
+        let mut table = UdpTable::with_limits(mpsc::channel(8).0, 1500, limits, turned_away.clone());
+        let mine = fill(&mut table, 1, 443, device(1));
+        assert_eq!(mine.len(), 4, "one device's flows");
+        let theirs = fill(&mut table, 2, 443, device(2));
+        assert_eq!(theirs.len(), 2, "the rest of the table");
+        let seen = turned_away.snapshot();
+        assert_eq!((seen.udp_device_full, seen.udp_full), (1, 1));
+
+        // A lookup takes the reserve; the next finds it full.
+        let _lookup = table.receive(flow(3, 0, DNS_PORT), b"x", || device(3)).expect("room in the reserve");
+        assert!(table.receive(flow(3, 1, DNS_PORT), b"x", || device(3)).is_none());
+        let seen = turned_away.snapshot();
+        assert_eq!((seen.udp_device_full, seen.udp_full, seen.total()), (1, 2, 3));
+    }
+
+    #[tokio::test]
+    async fn on_a_server_a_device_may_hold_a_sixteenth_of_the_flows() {
+        let limits = EngineLimits::scaled(16 << 30, 65_536);
+        let mut table = UdpTable::with_limits(mpsc::channel(8).0, 1500, limits, Arc::default());
+        let open = (0..u16::MAX).map_while(|port| table.receive(flow(1, 0, port), b"x", || device(1))).collect::<Vec<_>>();
+        assert_eq!(open.len(), limits.udp / 16);
+        assert!(open.len() > MAX_FLOWS_PER_DEVICE);
     }
 
     #[tokio::test]

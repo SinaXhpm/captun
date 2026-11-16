@@ -652,6 +652,12 @@ pub(crate) fn lists_dir() -> PathBuf {
     lists_dir_of(NAME)
 }
 
+/// Where cable sharing's DHCP leases are kept between runs, so its devices
+/// keep their addresses, and stay known, across a restart.
+pub(crate) fn cable_leases_file() -> PathBuf {
+    data_dir().join("cable-leases.json")
+}
+
 /// Where each device's data use is kept, a file per day.
 pub(crate) fn usage_dir() -> PathBuf {
     data_dir().join("usage")

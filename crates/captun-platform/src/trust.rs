@@ -854,12 +854,13 @@ mod tests {
         fn to(target: &Path, name: &str) -> Option<Self> {
             let link = std::env::temp_dir().join(format!("captun-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir(&link);
-            let made = std::process::Command::new(crate::tools::system_tool(r"System32\cmd.exe"))
-                .args(["/d", "/c", "mklink", "/J"])
-                .arg(&link)
-                .arg(target)
-                .output()
-                .is_ok_and(|out| out.status.success());
+            let made = crate::tools::output(
+                std::process::Command::new(crate::tools::system_tool(r"System32\cmd.exe"))
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(target),
+            )
+            .is_ok_and(|out| out.status.success());
             made.then(|| Self(link))
         }
     }

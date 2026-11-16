@@ -15,11 +15,16 @@
 //! can send requests under any MAC, so offers hold an address only briefly, new
 //! MACs and replies are rate-limited, and RELEASE/DECLINE only touch the
 //! sender's own address.
+//!
+//! The pool runs on the steady clock, so setting the computer's clock never
+//! ends leases early, and its leases can be saved and put back
+//! ([`SavedLeases`]), so devices keep their addresses, and count as known,
+//! across a restart.
 
 mod lease;
 mod message;
 mod server;
 
-pub use lease::{Lease, LeasePool, MAX_POOL_ADDRESSES};
+pub use lease::{Lease, LeasePool, MAX_POOL_ADDRESSES, SavedLease, SavedLeases};
 pub use message::{CLIENT_PORT, SERVER_PORT};
-pub use server::{Admission, DhcpServer, ServerConfig};
+pub use server::{Admission, Checks, DhcpServer, InUse, ServerConfig};

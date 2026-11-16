@@ -315,6 +315,11 @@ pub struct ServiceStatus {
     /// service itself. The app asks before it hands its own over.
     #[serde(default)]
     pub settings: SettingsHome,
+    /// Something to tell the admin about the settings the service read at
+    /// start: a file it could not use and set aside, or settings this version
+    /// does not know and left out. Gone once settings are saved again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_notice: Option<String>,
 }
 
 /// Who keeps Captun's settings.
@@ -354,6 +359,10 @@ pub struct ProxyStatus {
     /// How many devices used it in the last few minutes.
     #[serde(default)]
     pub devices: usize,
+    /// New connections were turned away in the last minute because it had as
+    /// many as it takes at once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +453,10 @@ pub struct RoutingStatus {
     /// behind, where the system can tell.
     #[serde(default)]
     pub dropped_packets: Option<u64>,
+    /// New connections were turned away in the last minute because Captun
+    /// carried as many as it can at once (each turned away is in the log).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1164,6 +1177,7 @@ mod tests {
             error: None,
             captured_packets: Some(1200),
             dropped_packets: Some(3),
+            full: false,
         };
         // As the GUI's types read it.
         assert_eq!(
@@ -1254,9 +1268,11 @@ mod tests {
             web_access: open,
             proxy: ProxyStatus::default(),
             settings: SettingsHome::Service,
+            settings_notice: None,
         });
         let mut old = old.unwrap();
         assert_eq!(old["settings"], "service");
+        assert!(old.get("settings_notice").is_none(), "nothing to tell: not sent");
         old.as_object_mut().unwrap().remove("web_access");
         // Nor of who keeps the settings: the app that started it does.
         old.as_object_mut().unwrap().remove("settings");
@@ -1284,6 +1300,7 @@ mod tests {
                 main: true,
             }],
             devices: 2,
+            full: false,
         };
         assert_eq!(
             serde_json::to_string(&running).unwrap(),

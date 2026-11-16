@@ -45,6 +45,7 @@ use tracing::info;
 use crate::{
     dispatch::SourceKey,
     flow::{ClientSide, Refusal},
+    limits::{Budget, EngineLimits, Full, TurnAways},
     packet::Tuple,
 };
 
@@ -77,29 +78,32 @@ const RX_BUFFER: usize = 32 * 1024;
 const TX_BUFFER: usize = 64 * 1024;
 const BIG_RX_BUFFER: usize = 64 * 1024;
 const BIG_TX_BUFFER: usize = 256 * 1024;
-/// Connections with big buffers at most, over the engine and per device.
-/// The pool of unlisted addresses never gets them, so made-up addresses
-/// cannot take them from the listed devices.
-const MAX_BIG: usize = 1024;
+/// Connections with big buffers at most, over the engine (by default, see
+/// [`EngineLimits`]) and per device. The pool of unlisted addresses never
+/// gets them, so made-up addresses cannot take them from the listed devices.
+pub(crate) const MAX_BIG: usize = 1024;
 const MAX_BIG_PER_DEVICE: usize = 32;
 /// Connections kept at most, connections per device, and handshakes in
-/// progress per device, counted over all the engine's stacks, so no device
-/// can take every slot from the others or exhaust memory with connection
-/// attempts. A full engine holds at most about 608 MiB of connection
-/// buffers: 1024 connections with big ones (320 KiB each) and 3072 with
-/// small ones (96 KiB). Their relays read 16 KiB at a time each way, 128 MiB
-/// more; UDP flows' queues and buffers are counted in `udp.rs` and `flow.rs`.
-const MAX_CONNECTIONS: usize = 4096;
-const MAX_CONNECTIONS_PER_DEVICE: usize = 256;
-const MAX_OPENING_PER_DEVICE: usize = 64;
+/// progress per device, by default, counted over all the engine's stacks, so
+/// no device can take every slot from the others or exhaust memory with
+/// connection attempts. A full engine holds at most about 608 MiB of
+/// connection buffers: 1024 connections with big ones (320 KiB each) and
+/// 3072 with small ones (96 KiB). Their relays read 16 KiB at a time each
+/// way, 128 MiB more; UDP flows' queues and buffers are counted in `udp.rs`
+/// and `flow.rs`. [`EngineLimits::scaled`] gives a server more, with small
+/// buffers.
+pub(crate) const MAX_CONNECTIONS: usize = 4096;
+pub(crate) const MAX_CONNECTIONS_PER_DEVICE: usize = 256;
+pub(crate) const MAX_OPENING_PER_DEVICE: usize = 64;
 /// What all the addresses no listed device holds share, made-up ones among
 /// them: room for a new device's first connections, which open before the
 /// device list has it, and too little to crowd out the listed devices.
 const MAX_UNLISTED_CONNECTIONS: usize = 64;
 pub(crate) const MAX_UNLISTED_OPENING: usize = 32;
-/// Handshakes in progress over every device, so half-open connections never
-/// take the room of finished ones, and their buffers stay under 320 MiB.
-const MAX_OPENING: usize = 1024;
+/// Handshakes in progress over every device, by default, so half-open
+/// connections never take the room of finished ones, and their buffers stay
+/// under 320 MiB.
+pub(crate) const MAX_OPENING: usize = 1024;
 /// How long a connection may take to finish its handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// An idle connection is checked on this often. Push channels (notifications,
@@ -121,9 +125,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Connection slots, counted over all the engine's stacks, so the caps hold
-/// however a device's connections are spread among them.
-#[derive(Debug, Default)]
-pub(crate) struct Slots(Mutex<SlotBooks>);
+/// however a device's connections are spread among them, and the
+/// connections refused for want of one.
+#[derive(Debug)]
+pub(crate) struct Slots {
+    books: Mutex<SlotBooks>,
+    limits: EngineLimits,
+    turned_away: Arc<TurnAways>,
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self::new(EngineLimits::default(), Arc::default())
+    }
+}
 
 #[derive(Debug, Default)]
 struct SlotBooks {
@@ -144,17 +159,6 @@ struct DeviceSlots {
     big: usize,
 }
 
-/// A budget's caps: connections, handshakes in progress, and connections
-/// with big buffers.
-fn caps(key: SourceKey) -> (usize, usize, usize) {
-    match key {
-        SourceKey::Unlisted => (MAX_UNLISTED_CONNECTIONS, MAX_UNLISTED_OPENING, 0),
-        SourceKey::Device(_) | SourceKey::Address(_) => {
-            (MAX_CONNECTIONS_PER_DEVICE, MAX_OPENING_PER_DEVICE, MAX_BIG_PER_DEVICE)
-        }
-    }
-}
-
 /// The buffers a connection was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Size {
@@ -173,35 +177,69 @@ impl Size {
 }
 
 impl Slots {
+    /// Slots for the engine's `limits`, counting the connections refused in
+    /// `turned_away`.
+    pub(crate) fn new(limits: EngineLimits, turned_away: Arc<TurnAways>) -> Self {
+        Self { books: Mutex::default(), limits, turned_away }
+    }
+
+    /// A budget's caps: connections, handshakes in progress, and connections
+    /// with big buffers.
+    fn caps(&self, key: SourceKey) -> (usize, usize, usize) {
+        match key {
+            SourceKey::Unlisted => (MAX_UNLISTED_CONNECTIONS, MAX_UNLISTED_OPENING, 0),
+            SourceKey::Device(_) | SourceKey::Address(_) => {
+                (self.limits.tcp_per_device, self.limits.tcp_opening_per_device, MAX_BIG_PER_DEVICE)
+            }
+        }
+    }
+
     /// Takes a slot for a new connection drawing on `key`, unless that would
     /// pass a cap, and says which buffers it gets: big ones while both the
-    /// engine's and the budget's last.
+    /// engine's and the budget's last. A connection refused is counted, and
+    /// said in the log now and then.
     fn take(&self, key: SourceKey) -> Option<Size> {
-        let mut books = lock(&self.0);
-        let books = &mut *books;
-        if books.total >= MAX_CONNECTIONS || books.opening >= MAX_OPENING {
-            return None;
+        let why = match self.try_take(key) {
+            Ok(size) => return Some(size),
+            Err(why) => why,
+        };
+        match why {
+            Full::Tcp => self.turned_away.note(why, &self.limits.tcp),
+            Full::TcpOpening => self.turned_away.note(why, &self.limits.tcp_opening),
+            _ => self.turned_away.note(why, &Budget(key)),
         }
-        let (max_open, max_opening, max_big) = caps(key);
+        None
+    }
+
+    fn try_take(&self, key: SourceKey) -> Result<Size, Full> {
+        let (max_open, max_opening, max_big) = self.caps(key);
+        let mut books = lock(&self.books);
+        let books = &mut *books;
+        if books.total >= self.limits.tcp {
+            return Err(Full::Tcp);
+        }
+        if books.opening >= self.limits.tcp_opening {
+            return Err(Full::TcpOpening);
+        }
         let slots = books.devices.entry(key).or_default();
         if slots.open >= max_open || slots.opening >= max_opening {
-            return None;
+            return Err(Full::TcpDevice);
         }
         slots.open += 1;
         slots.opening += 1;
         books.total += 1;
         books.opening += 1;
-        if slots.big < max_big && books.big < MAX_BIG {
+        if slots.big < max_big && books.big < self.limits.tcp_big {
             slots.big += 1;
             books.big += 1;
-            return Some(Size::Big);
+            return Ok(Size::Big);
         }
-        Some(Size::Small)
+        Ok(Size::Small)
     }
 
     /// One of `key`'s connections is out of its handshake, done or failed.
     fn handshake_over(&self, key: SourceKey) {
-        let mut books = lock(&self.0);
+        let mut books = lock(&self.books);
         let books = &mut *books;
         if let Some(slots) = books.devices.get_mut(&key)
             && slots.opening > 0
@@ -214,7 +252,7 @@ impl Slots {
     /// Gives back the slot of one of `key`'s connections; `opening` when it
     /// was still in its handshake, and its big buffers' slot if it had them.
     fn give_back(&self, key: SourceKey, opening: bool, size: Size) {
-        let mut books = lock(&self.0);
+        let mut books = lock(&self.books);
         let books = &mut *books;
         let Entry::Occupied(mut entry) = books.devices.entry(key) else { return };
         let slots = entry.get_mut();
@@ -237,9 +275,10 @@ impl Slots {
     /// handshake to `to`, if `to` has room for it. Only unlisted connections
     /// move, and they never have big buffers.
     fn move_slot(&self, from: SourceKey, to: SourceKey) -> bool {
-        let mut books = lock(&self.0);
+        let most = self.caps(to).0;
+        let mut books = lock(&self.books);
         let books = &mut *books;
-        if from == to || books.devices.get(&to).is_some_and(|slots| slots.open >= caps(to).0) {
+        if from == to || books.devices.get(&to).is_some_and(|slots| slots.open >= most) {
             return false;
         }
         let Entry::Occupied(mut entry) = books.devices.entry(from) else { return false };
@@ -257,19 +296,19 @@ impl Slots {
 
     /// Connections open over all the stacks.
     pub(crate) fn total(&self) -> usize {
-        lock(&self.0).total
+        lock(&self.books).total
     }
 
     /// A budget's connections, and of them those still in their handshake.
     #[cfg(test)]
     fn held(&self, key: SourceKey) -> (usize, usize) {
-        lock(&self.0).devices.get(&key).map_or((0, 0), |slots| (slots.open, slots.opening))
+        lock(&self.books).devices.get(&key).map_or((0, 0), |slots| (slots.open, slots.opening))
     }
 
     /// Connections with big buffers: a budget's, and over every budget.
     #[cfg(test)]
     fn big(&self, key: SourceKey) -> (usize, usize) {
-        let books = lock(&self.0);
+        let books = lock(&self.books);
         (books.devices.get(&key).map_or(0, |slots| slots.big), books.big)
     }
 }
@@ -1115,6 +1154,51 @@ mod tests {
         slots.give_back(device(0), false, Size::Big);
         assert_eq!(sized(&slots, device(devices + 1)), Some(Size::Big));
         assert_eq!(slots.big(device(devices + 1)), (1, MAX_BIG));
+    }
+
+    #[test]
+    fn every_refused_connection_is_counted_by_why() {
+        let limits = EngineLimits { tcp: 8, tcp_opening: 4, tcp_per_device: 3, tcp_opening_per_device: 2, ..EngineLimits::default() };
+        let turned_away = Arc::new(TurnAways::default());
+        let slots = Slots::new(limits, turned_away.clone());
+        // One device: two handshakes at once, then three connections.
+        assert!(slots.take(device(1)).is_some() && slots.take(device(1)).is_some());
+        assert!(slots.take(device(1)).is_none(), "a third handshake at once");
+        slots.handshake_over(device(1));
+        slots.handshake_over(device(1));
+        assert!(open(&slots, device(1)));
+        assert!(!open(&slots, device(1)), "a fourth connection");
+        // The engine's four handshakes at once.
+        for n in [2, 2, 3, 3] {
+            assert!(slots.take(device(n)).is_some());
+        }
+        assert!(slots.take(device(4)).is_none(), "a fifth handshake at once");
+        // Its eight connections.
+        slots.handshake_over(device(2));
+        assert!(open(&slots, device(4)));
+        assert_eq!(slots.total(), 8);
+        assert!(slots.take(device(5)).is_none(), "a ninth connection");
+
+        let seen = turned_away.snapshot();
+        assert_eq!((seen.tcp_device_full, seen.tcp_opening_full, seen.tcp_full), (2, 1, 1));
+        assert_eq!((seen.udp_full, seen.udp_device_full), (0, 0));
+        assert!(seen.last_full.is_some());
+    }
+
+    #[test]
+    fn on_a_server_a_device_may_hold_a_sixteenth_of_the_engine() {
+        let limits = EngineLimits::scaled(16 << 30, 65_536);
+        let slots = Slots::new(limits, Arc::default());
+        let mut opened = 0;
+        while open(&slots, device(1)) {
+            opened += 1;
+        }
+        assert_eq!(opened, limits.tcp / 16);
+        assert!(opened > MAX_CONNECTIONS_PER_DEVICE, "no more than by default");
+        // Of them, the first 32 got big buffers; past the default, the
+        // engine's connections get small ones.
+        assert_eq!(slots.big(device(1)), (MAX_BIG_PER_DEVICE, MAX_BIG_PER_DEVICE));
+        assert_eq!(limits.tcp_big, MAX_BIG);
     }
 
     const DEVICE: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 5), 40_000);

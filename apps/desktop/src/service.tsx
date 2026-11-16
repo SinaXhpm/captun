@@ -1,8 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, errorMessage } from "./api";
+import { api, errorMessage, onEventsResumed } from "./api";
 import { useToast } from "./components/Toast";
 import { useConnectionEvent, useInterval, useIpcEvent } from "./hooks";
 import type {
+  CaptureBatch,
   CapturedFlow,
   ClientProfile,
   ClientView,
@@ -62,11 +63,45 @@ export function ServiceProvider({ children }: { children: ReactNode }) {
   const [clients, setClients] = useState<ClientView[]>([]);
   const [config, setConfig] = useState<Config | null>(null);
   const connected = connection?.connected ?? false;
+  // Counts the times what events keep current has to be asked for again:
+  // the service came back, or a dropped event stream did (in a browser).
+  const [resync, setResync] = useState(0);
+  // Whether the service was last seen connected, event by event. Should it
+  // go and come back between two draws, `connected` never changes, yet
+  // events were missed meanwhile.
+  const seenConnected = useRef(false);
+  const noteConnection = useCallback((next: ConnectionStatus) => {
+    if (next.connected && !seenConnected.current) setResync((n) => n + 1);
+    seenConnected.current = next.connected;
+    setConnection(next);
+  }, []);
 
   useEffect(() => {
-    api.connectionStatus().then(setConnection, () => undefined);
+    api.connectionStatus().then(noteConnection, () => undefined);
+  }, [noteConnection]);
+  useConnectionEvent(noteConnection);
+  // A stream opened again starts with how the service stands: a "connected"
+  // then counts as coming back, so the page asks again for what it missed.
+  useEffect(
+    () =>
+      onEventsResumed(() => {
+        seenConnected.current = false;
+      }),
+    [],
+  );
+
+  // Answers and events come by different ways: a device list asked for is
+  // used only if no newer one came as an event meanwhile.
+  const clientsSeen = useRef(0);
+  const refreshClients = useCallback(async () => {
+    const asked = clientsSeen.current;
+    try {
+      const list = await api.listClients();
+      if (clientsSeen.current === asked) setClients(list);
+    } catch {
+      // The connection banner already explains outages.
+    }
   }, []);
-  useConnectionEvent(setConnection);
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -85,23 +120,26 @@ export function ServiceProvider({ children }: { children: ReactNode }) {
   }, [toast]);
 
   // The config is always available: from the service, or from the copy saved
-  // on this computer while the service is not running.
+  // on this computer while the service is not running. Asked for again with
+  // the rest whenever events may have been missed.
   useEffect(() => {
     void refreshConfig();
     if (!connected) {
+      clientsSeen.current += 1;
       setStatus(null);
       setClients([]);
       return;
     }
     void refreshStatus();
-    void api.listClients().then(setClients, () => undefined);
-  }, [connected, refreshStatus, refreshConfig]);
+    void refreshClients();
+  }, [connected, resync, refreshStatus, refreshConfig, refreshClients]);
 
   useInterval(() => void refreshStatus(), STATUS_POLL_MS, connected);
 
   useIpcEvent((event) => {
     switch (event.kind) {
       case "clients":
+        clientsSeen.current += 1;
         setClients(event.data);
         break;
       case "traffic":
@@ -185,8 +223,8 @@ export function ServiceProvider({ children }: { children: ReactNode }) {
         <ClientsContext.Provider value={clients}>
           <TrafficProvider connected={connected}>
             <DnsLogProvider>
-              <CaptureProvider connected={connected}>
-                <ListsProvider>{children}</ListsProvider>
+              <CaptureProvider connected={connected} resync={resync}>
+                <ListsProvider resync={resync}>{children}</ListsProvider>
               </CaptureProvider>
             </DnsLogProvider>
           </TrafficProvider>
@@ -358,10 +396,9 @@ const CaptureContext = createContext<CaptureValue | null>(null);
 /**
  * `flows` (oldest first, ids rising) with `incoming` put in: one already there
  * is replaced, a new one goes in its place by id, and only the newest
- * CAPTURE_LIMIT stay. With `keepOld`, those already there win: a whole record
- * asked for while batches came in may be older than they are.
+ * CAPTURE_LIMIT stay.
  */
-export function mergeFlows(flows: CapturedFlow[], incoming: CapturedFlow[], keepOld = false): CapturedFlow[] {
+export function mergeFlows(flows: CapturedFlow[], incoming: CapturedFlow[]): CapturedFlow[] {
   if (incoming.length === 0) return flows;
   const sorted = incoming.every((f, i) => i === 0 || incoming[i - 1]!.id < f.id) ? incoming : [...incoming].sort((a, b) => a.id - b.id);
   const out: CapturedFlow[] = [];
@@ -377,7 +414,7 @@ export function mergeFlows(flows: CapturedFlow[], incoming: CapturedFlow[], keep
       out.push(got);
       j += 1;
     } else {
-      out.push(keepOld ? have : got);
+      out.push(got);
       i += 1;
       j += 1;
     }
@@ -385,44 +422,70 @@ export function mergeFlows(flows: CapturedFlow[], incoming: CapturedFlow[], keep
   return out.length > CAPTURE_LIMIT ? out.slice(out.length - CAPTURE_LIMIT) : out;
 }
 
+/** `now` with a batch the service sent put in. */
+function withBatch(now: CaptureState, batch: CaptureBatch): CaptureState {
+  // Another record (the service started again, or someone cleared it): what came before is gone.
+  if (now.run !== batch.run) return { run: batch.run, flows: mergeFlows([], batch.flows), dropped: batch.dropped, older: 0 };
+  if (batch.flows.length === 0 && batch.dropped === 0) return now;
+  return { ...now, flows: mergeFlows(now.flows, batch.flows), dropped: now.dropped + batch.dropped };
+}
+
+/**
+ * `now` with the whole record as the service has it: its connections win over
+ * the app's, which may be out of date when events were missed.
+ */
+function withRecord(now: CaptureState, all: CaptureBatch): CaptureState {
+  return now.run === all.run
+    ? { ...now, flows: mergeFlows(now.flows, all.flows), older: all.dropped }
+    : { run: all.run, flows: mergeFlows([], all.flows), dropped: 0, older: all.dropped };
+}
+
 /**
  * The recorded devices' connections, kept apart from the rest of the
  * service's state: batches come a few times a second, and only the Capture
  * page needs to redraw for them. The whole record is asked for whenever the
- * service is reached, so what came while the app was away shows too.
+ * service is reached, or events may have been missed (`resync`), so what
+ * came meanwhile shows too.
  */
-function CaptureProvider({ connected, children }: { connected: boolean; children: ReactNode }) {
+function CaptureProvider({ connected, resync, children }: { connected: boolean; resync: number; children: ReactNode }) {
   const [state, setState] = useState<CaptureState>(NO_CAPTURE);
+  // Batches that came while the whole record was on its way: put in again on
+  // top of it, as they may be newer than what it holds.
+  const sinceAsked = useRef<CaptureBatch[] | null>(null);
 
   useIpcEvent((event) => {
     if (event.kind !== "capture") return;
-    const batch = event.data;
-    setState((now) => {
-      // Another record (the service started again, or someone cleared it): what came before is gone.
-      if (now.run !== batch.run) return { run: batch.run, flows: mergeFlows([], batch.flows), dropped: batch.dropped, older: 0 };
-      if (batch.flows.length === 0 && batch.dropped === 0) return now;
-      return { ...now, flows: mergeFlows(now.flows, batch.flows), dropped: now.dropped + batch.dropped };
-    });
+    sinceAsked.current?.push(event.data);
+    setState((now) => withBatch(now, event.data));
   });
 
   useEffect(() => {
     if (!connected) return;
     let live = true;
+    const arrived: CaptureBatch[] = [];
+    sinceAsked.current = arrived;
+    const stop = () => {
+      if (sinceAsked.current === arrived) sinceAsked.current = null;
+    };
     api.getCapture().then(
       (all) => {
+        stop();
         if (!live) return;
+        // Their flows only: what they left out is counted already.
         setState((now) =>
-          now.run === all.run
-            ? { ...now, flows: mergeFlows(now.flows, all.flows, true), older: all.dropped }
-            : { run: all.run, flows: mergeFlows([], all.flows), dropped: 0, older: all.dropped },
+          arrived.reduce(
+            (next, batch) => (next.run === batch.run ? { ...next, flows: mergeFlows(next.flows, batch.flows) } : withBatch(next, batch)),
+            withRecord(now, all),
+          ),
         );
       },
-      () => undefined,
+      stop,
     );
     return () => {
       live = false;
+      stop();
     };
-  }, [connected]);
+  }, [connected, resync]);
 
   const clear = useCallback(async () => {
     await api.clearCapture();
@@ -475,9 +538,10 @@ function reportLists(toast: ReturnType<typeof useToast>, lists: ListStatus[]) {
  * The online lists, kept above the pages: the service downloads them in the
  * background, one after another, which can take minutes, and the Rules page
  * may be left and opened again meanwhile. Lists are downloaded only when
- * `update` is called; asking how they stand downloads nothing.
+ * `update` is called; asking how they stand downloads nothing. Asked again
+ * whenever events may have been missed (`resync`): the end of an update, say.
  */
-function ListsProvider({ children }: { children: ReactNode }) {
+function ListsProvider({ resync, children }: { resync: number; children: ReactNode }) {
   const { connected, config } = useServiceCore();
   const toast = useToast();
   const [progress, setProgress] = useState<ListsProgress>(NO_LISTS);
@@ -515,7 +579,8 @@ function ListsProvider({ children }: { children: ReactNode }) {
     if (event.kind === "lists") receive(event.data);
   });
 
-  // Again whenever the rules name other lists, or the service comes or goes.
+  // Again whenever the rules name other lists, the service comes or goes, or
+  // events may have been missed.
   const links = (config?.rule ?? []).flatMap((r) => r.lists ?? []).join("\n");
   useEffect(() => {
     if (!connected) {
@@ -526,7 +591,7 @@ function ListsProvider({ children }: { children: ReactNode }) {
       return;
     }
     ask(api.getLists).catch(() => undefined);
-  }, [connected, links, ask]);
+  }, [connected, links, resync, ask]);
 
   // A busy connection may drop an event: while an update runs, asking now
   // and then makes sure its end is seen.

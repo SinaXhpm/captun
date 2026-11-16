@@ -16,6 +16,8 @@ Group=captun
 ExecStart=/usr/bin/captun-web --listen 0.0.0.0:7373 --data-dir /var/lib/captun-web --assets /usr/share/captun/web
 Restart=on-failure
 RestartSec=3
+# Each browser tab holds connections open (live updates): room for many.
+LimitNOFILE=65536
 StateDirectory=captun-web
 StateDirectoryMode=0700
 UMask=0077

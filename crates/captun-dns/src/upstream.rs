@@ -42,18 +42,26 @@ const KEEP_IDLE_FOR: Duration = Duration::from_secs(25);
 /// Idle connections kept for each outbound once its queries are answered
 /// (while others are being asked, as many as they may want) ...
 const KEEP_PER_OUTBOUND: usize = 16;
-/// ... and over all outbounds, for one upstream. The one put back longest ago
-/// goes first.
+/// ... and over all outbounds, for one upstream, besides those the queries
+/// asking will take. The one put back longest ago goes first.
 const KEEP_AT_MOST: usize = 64;
 /// Queries asking over connections to one upstream through one outbound at
-/// once. The others wait their turn and then take a connection one of these
-/// put back, so a burst of queries opens this many connections at most
-/// instead of one (and a handshake) each.
-const STREAMS_AT_ONCE: usize = 32;
+/// once, each on a connection of its own (TCP, DoT and DoH here carry one
+/// query at a time). The others wait their turn and then take a connection
+/// one of these put back, so a burst of queries opens this many connections
+/// at most instead of one (and a handshake) each.
+///
+/// As many as the handler lets a server that stopped answering have waiting
+/// (a quarter of its 1024 places), so names slow to look up hold up the
+/// others only once 32 devices ask for such names together, each with its
+/// [`TURNS_PER_DEVICE`]. Each connection is held by a query being answered,
+/// so all upstreams together have at most 1024 open, besides the idle ones
+/// kept ([`KEEP_AT_MOST`]).
+const STREAMS_AT_ONCE: usize = 256;
 /// Of those, the turns one device may have. Its other queries wait behind its
 /// own, not in front of other devices' queries, so a device whose names take
 /// long to look up does not hold up the others.
-const TURNS_PER_DEVICE: usize = STREAMS_AT_ONCE / 4;
+const TURNS_PER_DEVICE: usize = 8;
 /// A kept connection idle longer than this may have been dropped by the
 /// network without a word, so it gets only [`KEPT_ANSWER_WITHIN`] to answer,
 /// leaving time to ask again on a new one. One used more recently is alive
@@ -142,9 +150,14 @@ impl Pool {
         !self.devices.is_empty()
     }
 
-    /// Queries other than the caller's that hold a turn or wait for one.
+    /// Queries that hold a turn or wait for one.
+    fn asking(&self) -> usize {
+        self.devices.values().map(|share| share.queries).sum()
+    }
+
+    /// Those other than the caller's.
     fn others_asking(&self) -> usize {
-        self.devices.values().map(|share| share.queries).sum::<usize>().saturating_sub(1)
+        self.asking().saturating_sub(1)
     }
 
     /// Moves the connections idle too long to `gone`; all of them once the
@@ -413,10 +426,13 @@ impl Upstream {
             // `now` was read under the lock, so each pool stays oldest first.
             pool.idle.push_back(Idle { stream, since: now });
 
+            // Those queries asking may take soon are not spare: a burst may
+            // need more than are kept for later.
             let mut kept: usize = pools.values().map(|pool| pool.idle.len()).sum();
             while kept > KEEP_AT_MOST {
                 let oldest = pools
                     .values_mut()
+                    .filter(|pool| pool.idle.len() > pool.asking())
                     .filter_map(|pool| Some((pool.idle.front()?.since, pool)))
                     .min_by_key(|(since, _)| *since);
                 let Some((_, pool)) = oldest else { break };
@@ -808,9 +824,9 @@ mod tests {
         .collect()
     }
 
-    /// Asks `count` queries at once from 8 devices, all answered.
-    async fn ask_at_once(upstream: &Arc<Upstream>, outbound: &Arc<dyn Outbound>, count: u16) {
-        let asking = spawn_asking(upstream, outbound, 0..count, |id| 20 + id % 8);
+    /// Asks `count` queries at once from `devices` devices, all answered.
+    async fn ask_at_once(upstream: &Arc<Upstream>, outbound: &Arc<dyn Outbound>, count: u16, devices: u16) {
+        let asking = spawn_asking(upstream, outbound, 0..count, |id| 20 + id % devices);
         for (id, asked) in (0..count).zip(asking) {
             assert_eq!(header_id(&asked.await.unwrap().unwrap()), Some(id));
         }
@@ -862,33 +878,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_burst_of_queries_shares_32_connections() {
+    async fn a_burst_of_queries_shares_256_connections() {
         let (address, connections) = tcp_server_on("127.0.0.1:0", false, after(Duration::from_millis(50))).await;
         let upstream = Arc::new(tcp_upstream(address));
         let direct = outbound("direct");
-        ask_at_once(&upstream, &direct, 100).await;
+        // 40 devices, more than the 32 whose turns make up all the server's.
+        ask_at_once(&upstream, &direct, 600, 40).await;
         assert_eq!(connections.load(Ordering::SeqCst), STREAMS_AT_ONCE, "the others waited their turn and took one of these");
         assert_eq!(upstream.idle_total(), KEEP_PER_OUTBOUND, "once all are answered, the others are closed");
     }
 
     #[tokio::test]
-    async fn a_server_that_does_not_answer_gets_32_connections_at_most() {
+    async fn a_server_that_does_not_answer_gets_256_connections_at_most() {
         let (address, connections) = tcp_server_on("127.0.0.1:0", false, Arc::new(|_| None)).await;
         let upstream = Arc::new(tcp_upstream(address));
         let direct = outbound("direct");
         let started = Instant::now();
-        // 5 devices with 8 queries each.
-        let asking = spawn_asking(&upstream, &direct, 0..40, |id| 20 + id % 5);
-        // All 32 are opened at once; a busy computer may take a moment longer
-        // to accept them. Then a moment more, for a 33rd to show if there were one.
-        for _ in 0..300 {
+        // 40 devices with 8 queries each.
+        let asking = spawn_asking(&upstream, &direct, 0..320, |id| 20 + id % 40);
+        // All 256 are opened at once; a busy computer may take a moment longer
+        // to accept them. Then a moment more, for a 257th to show if there were one.
+        for _ in 0..450 {
             if connections.load(Ordering::SeqCst) >= STREAMS_AT_ONCE {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(connections.load(Ordering::SeqCst), STREAMS_AT_ONCE, "the other 8 wait for a turn");
+        assert_eq!(connections.load(Ordering::SeqCst), STREAMS_AT_ONCE, "the other 64 wait for a turn");
         let mut timed_out = 0;
         for asked in asking {
             // A waiting one whose time ends a moment after the others' may get
@@ -899,7 +916,8 @@ mod tests {
             }
         }
         assert!(timed_out >= STREAMS_AT_ONCE);
-        assert!(started.elapsed() < QUERY_TIMEOUT + Duration::from_secs(1), "those waiting for a turn gave up in time too");
+        // A busy computer may start the 320 a moment late.
+        assert!(started.elapsed() < QUERY_TIMEOUT + Duration::from_secs(2), "those waiting for a turn gave up in time too");
         assert_eq!((upstream.idle_total(), upstream.devices_asking()), (0, 0));
     }
 
@@ -936,6 +954,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_names_from_a_few_devices_leave_turns_for_the_others() {
+        // 20 devices ask for names that take 2.5 s to look up, as when their
+        // own name servers are slow, each with all its turns; device 200's
+        // names are found at once. Well inside a query's 5 s, so a busy
+        // machine opening 160 connections first still answers them all.
+        let slow: Delay = Arc::new(|id| Some(if id < 1000 { Duration::from_millis(2500) } else { Duration::ZERO }));
+        let (address, connections) = tcp_server_on("127.0.0.1:0", false, slow).await;
+        let upstream = Arc::new(tcp_upstream(address));
+        let direct = outbound("direct");
+        let slow = spawn_asking(&upstream, &direct, 0..160, |id| 20 + id % 20);
+        for _ in 0..300 {
+            if connections.load(Ordering::SeqCst) >= 160 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let asked = Instant::now();
+        assert_eq!(header_id(&ask_from(&upstream, &direct, device(200), 1000).await.unwrap()), Some(1000));
+        assert!(asked.elapsed() < Duration::from_secs(1), "answered at once, not after the slow names");
+        for asked in slow {
+            asked.await.unwrap().unwrap();
+        }
+        assert_eq!(upstream.devices_asking(), 0);
+    }
+
+    #[tokio::test]
     async fn a_query_that_never_got_a_turn_does_not_blame_the_server() {
         let (address, connections) = tcp_server(false).await;
         let upstream = tcp_upstream(address);
@@ -960,7 +1004,7 @@ mod tests {
         let upstream = Arc::new(tcp_upstream(address));
         let outbounds: Vec<_> = (0..5).map(|i| outbound(&format!("out{i}"))).collect();
         for outbound in &outbounds {
-            ask_at_once(&upstream, outbound, 16).await;
+            ask_at_once(&upstream, outbound, 16, 8).await;
             assert_eq!(upstream.idle_for(outbound), KEEP_PER_OUTBOUND);
         }
         let kept: Vec<_> = outbounds.iter().map(|outbound| upstream.idle_for(outbound)).collect();

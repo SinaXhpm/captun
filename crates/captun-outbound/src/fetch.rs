@@ -384,14 +384,10 @@ async fn get(outbound: &dyn Outbound, url: &Url, targets: &[TargetAddr], max_byt
             }
             body.truncate(length);
         }
-        // Read until the server closes, as asked.
-        None => {
-            while read_some(&mut stream, &mut body).await? > 0 {
-                if body.len() > max_bytes.saturating_mul(2) {
-                    return Err(too_large(max_bytes));
-                }
-            }
-        }
+        // Read until the server closes, as asked. A chunked body says itself
+        // where it ends; any other is whole only if the close is the server's
+        // own, which over TLS it announces.
+        None => read_until_close(&mut stream, &mut body, max_bytes, url.https && !head.chunked).await?,
     }
     if head.chunked {
         body = dechunk(&body)?;
@@ -456,6 +452,38 @@ async fn read_some(stream: &mut BoxStream, buf: &mut Vec<u8>) -> io::Result<usiz
         }
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
         Err(e) => Err(e),
+    }
+}
+
+/// Reads the rest of a body that ends where the server closes the
+/// connection. With `close_announced`, a TLS connection that ends without the
+/// server saying so (no close_notify) is refused: anyone on the way can end
+/// a connection, and the body would look whole however much of it came.
+async fn read_until_close(
+    stream: &mut BoxStream,
+    body: &mut Vec<u8>,
+    max_bytes: usize,
+    close_announced: bool,
+) -> io::Result<()> {
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                body.extend_from_slice(&chunk[..n]);
+                if body.len() > max_bytes.saturating_mul(2) {
+                    return Err(too_large(max_bytes));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !close_announced => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the download was cut short: the secure connection ended without the server closing it",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -650,6 +678,60 @@ mod tests {
         assert!(message(fetch(&out, "http://lists.example/cut", 1024).await).contains("cut short"));
         assert!(message(fetch(&out, "http://lists.example/huge-chunk", 1024).await).contains("chunks are broken"));
         assert!(fetch(&out, "ftp://lists.example/x", 1024).await.is_err());
+    }
+
+    /// Gives its bytes, then fails as a TLS connection whose other end went away
+    /// without saying so.
+    struct Dropped(Vec<u8>);
+
+    impl tokio::io::AsyncRead for Dropped {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            if self.0.is_empty() {
+                let eof = io::Error::new(io::ErrorKind::UnexpectedEof, "peer closed connection without sending TLS close_notify");
+                return std::task::Poll::Ready(Err(eof));
+            }
+            let n = buf.remaining().min(self.0.len());
+            buf.put_slice(&self.0[..n]);
+            self.0.drain(..n);
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Dropped {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            data: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secure_download_that_ends_without_the_servers_close_is_cut_short() {
+        let mut stream: BoxStream = Box::new(Dropped(b"0.0.0.0 ads.example\n0.0.0.0 track".to_vec()));
+        let mut body = Vec::new();
+        let error = read_until_close(&mut stream, &mut body, 1024, true).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(error.to_string().contains("cut short"), "{error}");
+        // Where the body says itself where it ends (chunks), or there is no
+        // TLS to announce the close, the close is the end.
+        let mut stream: BoxStream = Box::new(Dropped(b"whole".to_vec()));
+        let mut body = Vec::new();
+        read_until_close(&mut stream, &mut body, 1024, false).await.unwrap();
+        assert_eq!(body, b"whole");
     }
 
     #[test]

@@ -22,8 +22,11 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
-tun = { version = "0.8", default-features = false, features = ["async"] }
+tun ={ version = "0.8", default-features = false, features = ["async"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

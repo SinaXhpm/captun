@@ -1,6 +1,7 @@
-//! Whether a DNS server can be reached on one way out, for devices that may
-//! be answered by this computer's own resolver instead (those that go out
-//! directly).
+//! Whether a DNS server can be reached on one way out. While it cannot,
+//! devices that go out directly are answered by this computer's own resolver
+//! instead, and the others' queries fail at once rather than each waiting out
+//! its time.
 //!
 //! A server counts as unreachable only after a few errors close together that
 //! say it could not be reached. A bad answer never counts: a device can cause

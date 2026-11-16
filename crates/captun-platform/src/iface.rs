@@ -299,9 +299,68 @@ pub fn find_by_addr(ip: &IpAddr) -> Option<Interface> {
     list().into_iter().find(|i| i.has_addr(ip))
 }
 
+/// Given to devices when this computer names no DNS server of its own.
+pub const FALLBACK_DNS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+
+/// Where systemd-resolved lists the DNS servers it asks, when the system's
+/// own resolv.conf names only its local stub (127.0.0.53).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const RESOLVED_SERVERS: &str = "/run/systemd/resolve/resolv.conf";
+
+/// The DNS server this computer itself uses, for devices to be given when
+/// Captun's own does not answer them: the first IPv4 one of its default
+/// adapter that is neither loopback nor unspecified (on Linux, the first
+/// systemd-resolved asks when the system names only its stub), else
+/// [`FALLBACK_DNS`]. Blocking: reads the system's adapters.
+pub fn system_dns_v4() -> Ipv4Addr {
+    let default = read_quietly(netdev::get_default_interface).and_then(Result::ok);
+    if let Some(found) = default.and_then(|adapter| first_dns_v4(&adapter.dns_servers)) {
+        return found;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(found) = std::fs::read_to_string(RESOLVED_SERVERS).ok().and_then(|text| resolv_conf_v4(&text)) {
+        return found;
+    }
+    FALLBACK_DNS
+}
+
+/// The first of `servers` devices can be sent to: IPv4, and neither this
+/// computer's loopback nor unspecified.
+fn first_dns_v4(servers: &[IpAddr]) -> Option<Ipv4Addr> {
+    servers.iter().find_map(|ip| match ip {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(*v4),
+        _ => None,
+    })
+}
+
+/// The first usable IPv4 `nameserver` of a resolv.conf.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolv_conf_v4(text: &str) -> Option<Ipv4Addr> {
+    let servers: Vec<IpAddr> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("nameserver"))
+        .filter_map(|rest| rest.split_whitespace().next()?.parse().ok())
+        .collect();
+    first_dns_v4(&servers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devices_are_given_a_dns_server_they_can_reach() {
+        let servers: Vec<IpAddr> = ["127.0.0.53", "::1", "0.0.0.0", "fe80::1", "192.168.1.1", "8.8.8.8"].map(|s| s.parse().unwrap()).to_vec();
+        assert_eq!(first_dns_v4(&servers), Some(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(first_dns_v4(&servers[..4]), None);
+        let resolved = "# This is /run/systemd/resolve/resolv.conf\nnameserver 127.0.0.53\nnameserver 2001:db8::1\nnameserver 10.0.0.1 \nsearch lan\n";
+        assert_eq!(resolv_conf_v4(resolved), Some(Ipv4Addr::new(10, 0, 0, 1)));
+        assert_eq!(resolv_conf_v4("nameserver 127.0.0.53\noptions edns0\n"), None);
+        // Whatever the system says, never a loopback address another device
+        // would take for itself.
+        let found = system_dns_v4();
+        assert!(!found.is_loopback() && !found.is_unspecified(), "{found}");
+    }
 
     #[test]
     fn loopback_is_listed() {

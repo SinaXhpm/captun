@@ -22,16 +22,19 @@ fn argv(program: &str, args: &[&str]) -> Argv {
 }
 
 /// One change to the system, and the command that reverts it if it needs
-/// reverting.
+/// reverting. With `unless`, the change is there already when that command
+/// succeeds (a firewall rule a run that ended abruptly left): it is not made
+/// twice, and still reverted.
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 struct Step {
     apply: Argv,
     undo: Option<Argv>,
+    unless: Option<Argv>,
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 fn step(apply: Argv, undo: Option<Argv>) -> Step {
-    Step { apply, undo }
+    Step { apply, undo, unless: None }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -40,6 +43,9 @@ pub enum AccessError {
     Unsupported,
     #[error("`{command}` failed: {message}")]
     Command { command: String, message: String },
+    /// A setting of the system that sharing cannot do without, in words.
+    #[error("{0}")]
+    System(String),
 }
 
 /// What is needed to bring an access network up on the PC side.
@@ -68,6 +74,10 @@ pub struct AccessSetup {
 /// works from `Drop`.
 pub struct AccessGuard {
     cleanup: Vec<Argv>,
+    /// Forwarding and room in the neighbor table, given back after the
+    /// commands in `cleanup` have run.
+    #[cfg(target_os = "linux")]
+    _holds: (crate::proc_sys::ForwardingHold, crate::proc_sys::RoomHold),
 }
 
 impl std::fmt::Debug for AccessGuard {
@@ -103,8 +113,24 @@ pub fn bring_up(setup: &AccessSetup) -> Result<AccessGuard, AccessError> {
     }
     #[cfg(target_os = "linux")]
     {
-        let cleanup = run_steps(&linux_steps(setup))?;
-        Ok(AccessGuard { cleanup })
+        let dev = setup.interface_system_name.as_str();
+        // Forwarding first: without it nothing else is worth doing.
+        let forwarding = crate::proc_sys::FORWARDING.hold().map_err(AccessError::System)?;
+        let room = crate::proc_sys::NEIGHBOR_ROOM.hold(crate::proc_sys::devices_in(setup.prefix_len));
+        let zone = firewalld_zone(dev);
+        let mut steps = linux_steps(setup);
+        let trusting = zone.as_ref().and_then(|zone| firewalld_step(dev, zone.as_deref()));
+        let trusted = trusting.is_some();
+        if let Some(trusting) = trusting {
+            // After the address and the link, before the rules.
+            steps.insert(2, trusting);
+        }
+        let cleanup = run_steps(&steps)?;
+        if let Some(zone) = zone.filter(|_| trusted) {
+            let was = zone.map_or_else(|| "its default zone".to_owned(), |zone| format!("its zone {zone}"));
+            tracing::info!("firewalld runs: {dev} is in its trusted zone while sharing runs, for this run only (it was in {was})");
+        }
+        Ok(AccessGuard { cleanup, _holds: (forwarding, room) })
     }
     #[cfg(target_os = "macos")]
     {
@@ -144,9 +170,7 @@ pub fn bring_up(setup: &AccessSetup) -> Result<AccessGuard, AccessError> {
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 fn run(program: &str, args: &[String]) -> Result<(), AccessError> {
     let tool = crate::tools::tool_name(program);
-    let output = crate::tools::command(program)
-        .args(args)
-        .output()
+    let output = crate::tools::output(crate::tools::command(program).args(args))
         .map_err(|e| AccessError::Command { command: tool.to_owned(), message: e.to_string() })?;
     if !output.status.success() {
         return Err(AccessError::Command {
@@ -171,6 +195,9 @@ fn run_steps(steps: &[Step]) -> Result<Vec<Argv>, AccessError> {
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 fn run_steps_with(steps: &[Step], mut run: impl FnMut(&Argv) -> Result<(), AccessError>) -> Result<Vec<Argv>, AccessError> {
     for (done, step) in steps.iter().enumerate() {
+        if step.unless.as_ref().is_some_and(|check| run(check).is_ok()) {
+            continue;
+        }
         if let Err(e) = run(&step.apply) {
             for undo in undo_of(&steps[..done]) {
                 if let Err(undo_failed) = run(&undo) {
@@ -248,45 +275,123 @@ fn windows_steps(setup: &AccessSetup) -> Vec<Step> {
     steps
 }
 
-/// Linux steps: assign the gateway address, bring the link up, allow the
-/// subnet's traffic to be forwarded and, for NAT, masquerade it. Forwarding
-/// is needed either way: the routing engine's policy routing forwards the
-/// devices' packets into its TUN and its replies back, and a system with
-/// forwarding off, or a firewall that drops it, would leave them no way out.
-/// Restored on cleanup.
+/// iptables (and ip6tables) waits up to 5 s for its lock (`-w 5`) instead of
+/// failing at once while another program (Docker, fail2ban, a firewall)
+/// holds it. iptables-nft takes it and has no lock to wait for.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+pub(crate) const IPTABLES_WAIT: [&str; 2] = ["-w", "5"];
+
+/// Linux steps: assign the gateway address, bring the link up, let DHCP and
+/// DNS at the gateway in, and allow the subnet's traffic to be forwarded
+/// and, for NAT, masquerade it. Forwarding is needed either way: the
+/// routing engine's policy routing forwards the devices' packets into its
+/// TUN and its replies back, and a firewall that drops it would leave them
+/// no way out. (Forwarding itself is turned on by `bring_up`.)
+///
+/// Each rule is looked for (`-C`) before it is put in, so one a run that
+/// ended abruptly left is not doubled; the address is set with `replace`,
+/// which an address left behind does not make fail. Restored on cleanup.
 #[cfg(any(target_os = "linux", test))]
 fn linux_steps(setup: &AccessSetup) -> Vec<Step> {
     let dev = setup.interface_system_name.as_str();
     let cidr = format!("{}/{}", setup.gateway, setup.prefix_len);
     let subnet = format!("{}/{}", setup.network, setup.prefix_len);
-    // An iptables rule, added with `-A` and removed with `-D`.
-    let iptables = |rule: &[&str]| {
-        let added = [&["-A"][..], rule].concat();
-        let removed = [&["-D"][..], rule].concat();
-        step(argv("iptables", &added), Some(argv("iptables", &removed)))
-    };
-    let nat_rule = |rule: &[&str]| {
-        let added = [&["-t", "nat", "-A"][..], rule].concat();
-        let removed = [&["-t", "nat", "-D"][..], rule].concat();
-        step(argv("iptables", &added), Some(argv("iptables", &removed)))
+    let gateway = setup.gateway.to_string();
+    // A rule in `chain` of `table` (the filter table when `None`), first in
+    // the chain or last, looked for first and taken out with `-D`.
+    let rule = |table: Option<&str>, chain: &str, first: bool, spec: &[&str]| {
+        let command = |action: &str, position: Option<&str>| {
+            let mut args: Vec<&str> = IPTABLES_WAIT.to_vec();
+            if let Some(table) = table {
+                args.extend(["-t", table]);
+            }
+            args.extend([action, chain]);
+            args.extend(position);
+            args.extend_from_slice(spec);
+            argv("iptables", &args)
+        };
+        let apply = if first { command("-I", Some("1")) } else { command("-A", None) };
+        Step { apply, undo: Some(command("-D", None)), unless: Some(command("-C", None)) }
     };
 
     let mut steps = vec![
-        step(argv("ip", &["addr", "add", &cidr, "dev", dev]), Some(argv("ip", &["addr", "del", &cidr, "dev", dev]))),
+        step(argv("ip", &["addr", "replace", &cidr, "dev", dev]), Some(argv("ip", &["addr", "del", &cidr, "dev", dev]))),
         step(argv("ip", &["link", "set", dev, "up"]), None),
-        // Accept inbound DHCP on this interface in case INPUT defaults to drop.
-        iptables(&["INPUT", "-i", dev, "-p", "udp", "--dport", "67", "-j", "ACCEPT"]),
-        step(argv("sysctl", &["-w", "net.ipv4.ip_forward=1"]), None),
+        // DHCP and DNS at the gateway are let in first, ahead of whatever
+        // firewall the system runs (ufw's chains would drop them). Captun's
+        // own device rules let the same through, so going first lets
+        // nothing more in.
+        rule(None, "INPUT", true, &["-i", dev, "-p", "udp", "--dport", "67", "-j", "ACCEPT"]),
+        rule(None, "INPUT", true, &["-i", dev, "-d", &gateway, "-p", "udp", "--dport", "53", "-j", "ACCEPT"]),
+        rule(None, "INPUT", true, &["-i", dev, "-d", &gateway, "-p", "tcp", "--dport", "53", "-j", "ACCEPT"]),
     ];
     if setup.nat {
-        steps.push(nat_rule(&["POSTROUTING", "-s", &subnet, "-j", "MASQUERADE"]));
+        steps.push(rule(Some("nat"), "POSTROUTING", false, &["-s", &subnet, "-j", "MASQUERADE"]));
     }
-    steps.push(iptables(&["FORWARD", "-s", &subnet, "-j", "ACCEPT"]));
-    steps.push(iptables(&["FORWARD", "-d", &subnet, "-j", "ACCEPT"]));
+    // Last in FORWARD: after the device rules' chain, which holds back what
+    // the settings refuse.
+    steps.push(rule(None, "FORWARD", false, &["-s", &subnet, "-j", "ACCEPT"]));
+    steps.push(rule(None, "FORWARD", false, &["-d", &subnet, "-j", "ACCEPT"]));
     steps
 }
 
-/// The pf anchor Captun loads its NAT rules into. macOS's stock pf.conf
+/// firewalld's names on D-Bus: its service, its object, and the interface
+/// of its zones.
+#[cfg(any(target_os = "linux", test))]
+const FIREWALLD: [&str; 3] = ["org.fedoraproject.FirewallD1", "/org/fedoraproject/FirewallD1", "org.fedoraproject.FirewallD1.zone"];
+
+/// firewalld keeps rules of its own beside iptables' and drops what the
+/// port's zone does not allow (DHCP and DNS from devices, in its usual
+/// zones) whatever iptables lets through. While sharing runs, the port is in
+/// its `trusted` zone, for this run only (never saved); Captun's own device
+/// rules still decide what devices reach. Undone by putting the port back
+/// in the zone it was in (`zone_before`) or, when it had none of its own,
+/// by taking it out of `trusted`. `None` when it is in `trusted` already.
+///
+/// Asked of firewalld itself over D-Bus (`busctl`, which never starts it):
+/// `firewall-cmd` hands a port NetworkManager manages over to
+/// NetworkManager, which saves the zone in the port's connection for good.
+#[cfg(any(target_os = "linux", test))]
+fn firewalld_step(dev: &str, zone_before: Option<&str>) -> Option<Step> {
+    const TRUSTED: &str = "trusted";
+    if zone_before == Some(TRUSTED) {
+        return None;
+    }
+    let [service, object, zones] = FIREWALLD;
+    let call = |method: &str, zone: &str| argv("busctl", &["--auto-start=no", "call", service, object, zones, method, "ss", zone, dev]);
+    let undo = match zone_before {
+        Some(zone) => call("changeZoneOfInterface", zone),
+        None => call("removeInterface", TRUSTED),
+    };
+    Some(step(call("changeZoneOfInterface", TRUSTED), Some(undo)))
+}
+
+/// The zone firewalld has `dev` in: `None` when firewalld is not running,
+/// `Some(None)` when the port has no zone of its own (the default one
+/// applies to it).
+#[cfg(target_os = "linux")]
+fn firewalld_zone(dev: &str) -> Option<Option<String>> {
+    let said = |args: &[&str]| {
+        let out = crate::tools::output(std::process::Command::new("firewall-cmd").args(args)).ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    // Not installed, or installed and stopped: nothing to do.
+    if said(&["--state"]).as_deref() != Some("running") {
+        return None;
+    }
+    // "no zone" comes with a failure.
+    let query = format!("--get-zone-of-interface={dev}");
+    Some(said(&[query.as_str()]).filter(|zone| is_zone_name(zone)))
+}
+
+/// Whether `text` is a firewalld zone's name (letters, digits, `-` and
+/// `_`), not a message in its place.
+#[cfg(any(target_os = "linux", test))]
+fn is_zone_name(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+// The pf anchor Captun loads its NAT rules into. macOS's stock pf.conf
 /// already evaluates every `com.apple/*` anchor, so no system file changes.
 #[cfg(any(target_os = "macos", test))]
 fn pf_anchor(network: Ipv4Addr) -> String {
@@ -498,19 +603,39 @@ mod tests {
         assert_eq!(ran, 1);
     }
 
+    /// A command as one line, the program first.
+    fn line(command: &Argv) -> String {
+        format!("{} {}", command.0, command.1.join(" "))
+    }
+
     #[test]
     fn linux_assigns_address_brings_up_and_masquerades() {
         let (apply, cleanup) = plan(&linux_steps(&setup(true)));
-        assert_eq!(apply[0].1, ["addr", "add", "10.73.0.1/24", "dev", "eth0"]);
-        assert_eq!(apply[1].1, ["link", "set", "eth0", "up"]);
-        assert!(apply.iter().any(|(_, a)| a.contains(&"MASQUERADE".to_string())));
+        let apply: Vec<String> = apply.iter().map(line).collect();
+        assert_eq!(
+            apply,
+            [
+                "ip addr replace 10.73.0.1/24 dev eth0",
+                "ip link set eth0 up",
+                "iptables -w 5 -I INPUT 1 -i eth0 -p udp --dport 67 -j ACCEPT",
+                "iptables -w 5 -I INPUT 1 -i eth0 -d 10.73.0.1 -p udp --dport 53 -j ACCEPT",
+                "iptables -w 5 -I INPUT 1 -i eth0 -d 10.73.0.1 -p tcp --dport 53 -j ACCEPT",
+                "iptables -w 5 -t nat -A POSTROUTING -s 10.73.0.0/24 -j MASQUERADE",
+                "iptables -w 5 -A FORWARD -s 10.73.0.0/24 -j ACCEPT",
+                "iptables -w 5 -A FORWARD -d 10.73.0.0/24 -j ACCEPT",
+            ]
+        );
         // Address removal is the final cleanup step; the rules come off before
         // it, each removed with the same match it was added with.
-        assert_eq!(cleanup.last().unwrap().1, ["addr", "del", "10.73.0.1/24", "dev", "eth0"]);
-        assert_eq!(cleanup[0].1, ["-D", "FORWARD", "-d", "10.73.0.0/24", "-j", "ACCEPT"]);
-        assert!(cleanup.iter().any(|(_, a)| *a == ["-t", "nat", "-D", "POSTROUTING", "-s", "10.73.0.0/24", "-j", "MASQUERADE"]));
-        assert!(cleanup.iter().any(|(_, a)| *a == ["-D", "INPUT", "-i", "eth0", "-p", "udp", "--dport", "67", "-j", "ACCEPT"]));
-        assert_eq!(cleanup.len(), 5, "nothing to undo for bringing the link up or turning forwarding on");
+        let cleanup: Vec<String> = cleanup.iter().map(line).collect();
+        assert_eq!(cleanup.last().unwrap(), "ip addr del 10.73.0.1/24 dev eth0");
+        assert_eq!(cleanup[0], "iptables -w 5 -D FORWARD -d 10.73.0.0/24 -j ACCEPT");
+        assert!(cleanup.contains(&"iptables -w 5 -t nat -D POSTROUTING -s 10.73.0.0/24 -j MASQUERADE".to_owned()));
+        assert!(cleanup.contains(&"iptables -w 5 -D INPUT -i eth0 -p udp --dport 67 -j ACCEPT".to_owned()));
+        assert!(cleanup.contains(&"iptables -w 5 -D INPUT -i eth0 -d 10.73.0.1 -p tcp --dport 53 -j ACCEPT".to_owned()));
+        assert_eq!(cleanup.len(), 7, "nothing to undo for bringing the link up");
+        // No `sysctl`: forwarding is written straight to /proc/sys.
+        assert!(!apply.iter().any(|c| c.contains("sysctl") || c.contains("ip_forward")));
     }
 
     /// While the routing engine carries the devices' traffic there is no
@@ -518,12 +643,106 @@ mod tests {
     #[test]
     fn linux_without_nat_still_lets_the_subnet_be_forwarded() {
         let (apply, cleanup) = plan(&linux_steps(&setup(false)));
-        assert!(apply.iter().any(|(program, a)| program == "sysctl" && *a == ["-w", "net.ipv4.ip_forward=1"]));
-        assert!(apply.iter().any(|(_, a)| *a == ["-A", "FORWARD", "-s", "10.73.0.0/24", "-j", "ACCEPT"]));
-        assert!(apply.iter().any(|(_, a)| *a == ["-A", "FORWARD", "-d", "10.73.0.0/24", "-j", "ACCEPT"]));
-        assert!(!apply.iter().any(|(_, a)| a.contains(&"MASQUERADE".to_owned())), "the engine's own way out, never NAT");
-        assert_eq!(cleanup[0].1, ["-D", "FORWARD", "-d", "10.73.0.0/24", "-j", "ACCEPT"]);
-        assert_eq!(cleanup.len(), 4, "the two forwarding rules, DHCP and the address");
+        let apply: Vec<String> = apply.iter().map(line).collect();
+        assert!(apply.contains(&"iptables -w 5 -A FORWARD -s 10.73.0.0/24 -j ACCEPT".to_owned()));
+        assert!(apply.contains(&"iptables -w 5 -A FORWARD -d 10.73.0.0/24 -j ACCEPT".to_owned()));
+        assert!(!apply.iter().any(|c| c.contains("MASQUERADE")), "the engine's own way out, never NAT");
+        assert_eq!(line(&cleanup[0]), "iptables -w 5 -D FORWARD -d 10.73.0.0/24 -j ACCEPT");
+        assert_eq!(cleanup.len(), 6, "the two forwarding rules, DHCP, DNS twice and the address");
+    }
+
+    /// Every iptables call waits for the lock another program may hold,
+    /// and every rule is looked for before it goes in, so a rule left by a
+    /// run that ended abruptly is not put in twice.
+    #[test]
+    fn linux_rules_left_by_a_crash_are_not_doubled() {
+        let steps = linux_steps(&setup(true));
+        for step in steps.iter().filter(|step| step.apply.0 == "iptables") {
+            let check = step.unless.as_ref().expect("looked for first");
+            let undo = step.undo.as_ref().unwrap();
+            for command in [&step.apply, check, undo] {
+                assert_eq!(command.1[..2], ["-w", "5"], "{}", line(command));
+            }
+            // The same rule: looked for and taken out as it was put in.
+            let rule = |command: &Argv, action: &str| {
+                let mut args = command.1.clone();
+                let at = args.iter().position(|a| a == action).unwrap();
+                args.remove(at);
+                // `-I INPUT 1`: the position is not part of the rule.
+                if action == "-I" {
+                    args.remove(at + 1);
+                }
+                args
+            };
+            let action = if step.apply.1.contains(&"-I".to_owned()) { "-I" } else { "-A" };
+            assert_eq!(rule(&step.apply, action), rule(check, "-C"));
+            assert_eq!(rule(&step.apply, action), rule(undo, "-D"));
+        }
+
+        // Rules found in place are not added again, and still come out.
+        let mut ran = Vec::new();
+        let cleanup = run_steps_with(&steps, |command| {
+            ran.push(line(command));
+            if command.1.contains(&"-C".to_owned()) && command.1.contains(&"67".to_owned()) {
+                Ok(())
+            } else if command.1.contains(&"-C".to_owned()) {
+                Err(AccessError::Command { command: "iptables".into(), message: "Bad rule".into() })
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert!(!ran.iter().any(|c| c.contains("-I INPUT 1 -i eth0 -p udp --dport 67")), "{ran:#?}");
+        assert!(ran.iter().any(|c| c.contains("-I INPUT 1 -i eth0 -d 10.73.0.1 -p udp --dport 53")), "{ran:#?}");
+        assert!(cleanup.iter().any(|c| line(c) == "iptables -w 5 -D INPUT -i eth0 -p udp --dport 67 -j ACCEPT"));
+        // The address is replaced, which one left behind does not make fail.
+        assert_eq!(ran[0], "ip addr replace 10.73.0.1/24 dev eth0");
+    }
+
+    /// DHCP and DNS at the gateway go first in INPUT, ahead of a firewall's
+    /// own chains (ufw drops them); forwarding goes last, behind the device
+    /// rules' chain.
+    #[test]
+    fn linux_lets_dhcp_and_dns_in_ahead_of_the_systems_firewall() {
+        let (apply, _) = plan(&linux_steps(&setup(false)));
+        for command in apply.iter().filter(|(_, args)| args.contains(&"INPUT".to_owned())) {
+            assert!(command.1.windows(3).any(|w| w == ["-I", "INPUT", "1"]), "{}", line(command));
+            assert!(command.1.ends_with(&["-j".to_owned(), "ACCEPT".to_owned()]), "{}", line(command));
+        }
+        let inputs: Vec<String> = apply.iter().filter(|(_, args)| args.contains(&"INPUT".to_owned())).map(line).collect();
+        assert_eq!(inputs.len(), 3, "DHCP, and DNS over UDP and TCP: {inputs:?}");
+        // DNS only at the gateway.
+        assert!(inputs.iter().filter(|c| c.contains("--dport 53")).all(|c| c.contains("-d 10.73.0.1 ")));
+        for command in apply.iter().filter(|(_, args)| args.contains(&"FORWARD".to_owned())) {
+            assert!(command.1.windows(2).any(|w| w == ["-A", "FORWARD"]), "{}", line(command));
+        }
+    }
+
+    #[test]
+    fn linux_puts_the_port_in_firewallds_trusted_zone_for_this_run_only() {
+        let [service, object, zones] = FIREWALLD;
+        let call = |method: &str, zone: &str| format!("busctl --auto-start=no call {service} {object} {zones} {method} ss {zone} eth0");
+
+        // In a zone of its own: put back there.
+        let step = firewalld_step("eth0", Some("public")).unwrap();
+        assert_eq!(line(&step.apply), call("changeZoneOfInterface", "trusted"));
+        assert_eq!(line(step.undo.as_ref().unwrap()), call("changeZoneOfInterface", "public"));
+        // In none (the default zone applies): taken out of trusted again.
+        let step = firewalld_step("eth0", None).unwrap();
+        assert_eq!(line(step.undo.as_ref().unwrap()), call("removeInterface", "trusted"));
+        // Trusted already: nothing to do, nothing to undo.
+        assert!(firewalld_step("eth0", Some("trusted")).is_none());
+        // Never saved: no `--permanent`, and not through firewall-cmd, which
+        // would have NetworkManager save it.
+        let all = [firewalld_step("eth0", Some("home")).unwrap(), firewalld_step("eth0", None).unwrap()];
+        for command in all.iter().flat_map(|s| std::iter::once(&s.apply).chain(&s.undo)) {
+            assert_eq!(command.0, "busctl");
+            assert!(!command.1.iter().any(|a| a.contains("permanent")), "{}", line(command));
+            assert_eq!(command.1[0], "--auto-start=no", "never starts a firewalld that is off");
+        }
+        // What firewall-cmd says instead of a zone is not taken for one.
+        assert!(is_zone_name("public") && is_zone_name("libvirt-routed") && is_zone_name("my_zone"));
+        assert!(!is_zone_name("no zone") && !is_zone_name("") && !is_zone_name("Error: x"));
     }
 
     #[test]

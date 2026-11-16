@@ -53,6 +53,13 @@ const MAX_IN_FLIGHT: usize = 1024;
 /// Queries one device may have being answered at once, so a device that
 /// floods queries leaves the others most of [`MAX_IN_FLIGHT`].
 const MAX_IN_FLIGHT_PER_DEVICE: usize = 64;
+/// Queries one DNS server may have waiting for answers through one outbound
+/// once it has answered none of them for [`STALLED_AFTER`]: a quarter of
+/// [`MAX_IN_FLIGHT`]. More for it are then answered at once, so one that
+/// stopped answering leaves the other places to the others' queries. One that
+/// keeps answering takes as many as the devices send.
+const MAX_WAITING_ON_STALLED: usize = MAX_IN_FLIGHT / 4;
+const STALLED_AFTER: Duration = Duration::from_secs(2);
 /// What localhost names stand for (RFC 6761).
 const LOOPBACK: [IpAddr; 2] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
 
@@ -85,10 +92,12 @@ pub enum Addresses {
 pub struct DnsHandler {
     settings: RwLock<Arc<DnsSettings>>,
     cache: Mutex<DnsCache>,
-    /// Whether each DNS server can be reached on each outbound, for routes
-    /// that can fall back to the system resolver. A server that answered last
-    /// has no entry.
+    /// Whether each DNS server can be reached on each outbound. A server that
+    /// answered last has no entry.
     reach: Mutex<HashMap<ServerVia, Reach>>,
+    /// The queries waiting for each DNS server's answer through each outbound
+    /// ([`Self::wait_on`]). A server with none waiting has no entry.
+    waiting: Mutex<HashMap<ServerVia, Waiting>>,
     system: SystemDns,
     /// Queries being answered at once ([`Self::admit`]).
     queries: Places,
@@ -161,6 +170,45 @@ impl Drop for Place {
     }
 }
 
+/// The queries sent to one DNS server through one outbound and not answered
+/// yet.
+#[derive(Debug)]
+struct Waiting {
+    count: usize,
+    /// When the server last answered one, or when the first of those waiting
+    /// now was sent.
+    since: Instant,
+}
+
+/// A query waiting for a DNS server's answer ([`DnsHandler::wait_on`]); it
+/// counts until this is dropped.
+struct WaitingOn<'a> {
+    waiting: &'a Mutex<HashMap<ServerVia, Waiting>>,
+    via: &'a ServerVia,
+}
+
+impl WaitingOn<'_> {
+    /// The server answered this one.
+    fn answered(&self) {
+        if let Some(waiting) = lock(self.waiting).get_mut(self.via) {
+            waiting.since = Instant::now();
+        }
+    }
+}
+
+impl Drop for WaitingOn<'_> {
+    fn drop(&mut self) {
+        let mut waiting = lock(self.waiting);
+        // There while one of its queries is.
+        if let Some(entry) = waiting.get_mut(self.via) {
+            entry.count = entry.count.saturating_sub(1);
+            if entry.count == 0 {
+                waiting.remove(self.via);
+            }
+        }
+    }
+}
+
 /// A query let in by [`DnsHandler::admit`]. It counts against the limits until
 /// this is dropped.
 #[derive(Debug)]
@@ -191,6 +239,7 @@ impl DnsHandler {
             settings: RwLock::new(Arc::new(settings)),
             cache: Mutex::new(cache),
             reach: Mutex::new(HashMap::new()),
+            waiting: Mutex::new(HashMap::new()),
             system,
             queries: Places::new(MAX_IN_FLIGHT, MAX_IN_FLIGHT_PER_DEVICE),
             router,
@@ -201,7 +250,7 @@ impl DnsHandler {
     /// Hot reload. The cache is cleared because upstreams, overrides or the
     /// blocklist may have changed what a name should resolve to; what was
     /// learned about reaching the DNS servers goes too, as their addresses may
-    /// have changed.
+    /// have changed. Queries waiting meanwhile still count until they end.
     pub fn update_settings(&self, settings: DnsSettings) {
         let capacity = settings.cache_size;
         *self.settings.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(settings);
@@ -360,18 +409,20 @@ impl DnsHandler {
         }
 
         // A DNS server that cannot be reached on this outbound is not waited
-        // on by every query, when the computer's own resolver can answer.
+        // on by every query (see `Reach`), and one that has stopped answering
+        // takes only so many places.
         let via = (key.upstream.clone(), key.outbound.clone());
-        if route.system_fallback && !self.asks_server(&via) {
-            let (response, outcome) = self.system_answer(request, qtype, name, &key, &settings, client).await;
+        let waiting = if self.asks_server(&via) { self.wait_on(&via) } else { None };
+        let Some(waiting) = waiting else {
+            let (response, outcome) = self.without_server(request, qtype, name, &key, &settings, route, client).await;
             return (response, outcome, upstream_id);
-        }
+        };
 
         match forward(upstream, request, &key, &route.outbound, client).await {
             Ok((response, raw)) => {
-                if route.system_fallback {
-                    self.answered(&via);
-                }
+                waiting.answered();
+                drop(waiting);
+                self.answered(&via);
                 if let Some(ttl) = cacheable_ttl(&response, settings.min_ttl, settings.max_ttl) {
                     // Copied to an exact-size buffer before the lock is taken.
                     let wire: Arc<[u8]> = raw.into();
@@ -387,20 +438,42 @@ impl DnsHandler {
                 (response, outcome, upstream_id)
             }
             // This query is answered by the computer's own resolver whatever
-            // the error; only those that say the server cannot be reached
-            // count towards skipping it for everyone (see `Reach`).
-            Err(e) if route.system_fallback => {
-                tracing::debug!(server = %via.0, outbound = %via.1, %name, "DNS server failed ({e}); asking this computer's DNS");
+            // the error, for a device that goes out directly; only errors that
+            // say the server cannot be reached count towards skipping it for
+            // everyone (see `Reach`).
+            Err(e) => {
+                drop(waiting);
+                tracing::debug!(server = %via.0, outbound = %via.1, %name, "DNS server failed: {e}");
                 if cannot_reach(&e) {
-                    self.not_reached(&via, &e);
+                    self.not_reached(&via, &e, route.system_fallback);
+                }
+                if !route.system_fallback {
+                    return (response_to(request, ResponseCode::ServFail), Outcome::Failed, upstream_id);
                 }
                 let (response, outcome) = self.system_answer(request, qtype, name, &key, &settings, client).await;
                 (response, outcome, upstream_id)
             }
-            Err(e) => {
-                tracing::debug!(upstream = %route.upstream, %name, "DNS upstream failed: {e}");
-                (response_to(request, ResponseCode::ServFail), Outcome::Failed, upstream_id)
-            }
+        }
+    }
+
+    /// The answer to a query its DNS server is not asked: this computer's
+    /// resolver's for a device that goes out directly, a failure at once for
+    /// the others.
+    #[allow(clippy::too_many_arguments)]
+    async fn without_server(
+        &self,
+        request: &Message,
+        qtype: RecordType,
+        name: &str,
+        key: &CacheKey,
+        settings: &DnsSettings,
+        route: &crate::DnsRoute,
+        client: IpAddr,
+    ) -> (Message, Outcome) {
+        if route.system_fallback {
+            self.system_answer(request, qtype, name, key, settings, client).await
+        } else {
+            (response_to(request, ResponseCode::ServFail), Outcome::Failed)
         }
     }
 
@@ -408,6 +481,29 @@ impl DnsHandler {
     /// cannot be reached on this outbound (see [`Reach`]).
     fn asks_server(&self, via: &ServerVia) -> bool {
         lock(&self.reach).get_mut(via).is_none_or(|reach| reach.should_ask(Instant::now()))
+    }
+
+    /// Counts a query as waiting for the DNS server's answer through this
+    /// outbound, or `None` when [`MAX_WAITING_ON_STALLED`] are waiting and it
+    /// has answered none for [`STALLED_AFTER`]: it is not asked then.
+    fn wait_on<'a>(&'a self, via: &'a ServerVia) -> Option<WaitingOn<'a>> {
+        let mut waiting = lock(&self.waiting);
+        let now = Instant::now();
+        match waiting.get_mut(via) {
+            Some(entry) => {
+                if entry.count >= MAX_WAITING_ON_STALLED && now.saturating_duration_since(entry.since) >= STALLED_AFTER {
+                    // Its own statement, so the lock is let go before logging.
+                    drop(waiting);
+                    tracing::debug!(server = %via.0, outbound = %via.1, "DNS server is not answering and has many queries waiting; not asked");
+                    return None;
+                }
+                entry.count += 1;
+            }
+            None => {
+                waiting.insert(via.clone(), Waiting { count: 1, since: now });
+            }
+        }
+        Some(WaitingOn { waiting: &self.waiting, via })
     }
 
     /// The server answered: the errors before no longer count.
@@ -419,13 +515,19 @@ impl DnsHandler {
         }
     }
 
-    fn not_reached(&self, via: &ServerVia, e: &io::Error) {
+    fn not_reached(&self, via: &ServerVia, e: &io::Error, system_fallback: bool) {
         let marked = lock(&self.reach).entry(via.clone()).or_default().failed(Instant::now());
-        if marked {
+        if marked && system_fallback {
             tracing::info!(
                 server = %via.0,
                 outbound = %via.1,
                 "DNS server cannot be reached ({e}); devices that go out directly get this computer's DNS answers until it answers again"
+            );
+        } else if marked {
+            tracing::info!(
+                server = %via.0,
+                outbound = %via.1,
+                "DNS server cannot be reached ({e}); lookups through this outbound fail at once, and one is tried every few seconds, until it answers again"
             );
         }
     }
@@ -722,7 +824,12 @@ mod tests {
     /// A DNS server on UDP that finds every name at [`SERVER_FOUND`]; counts
     /// the queries.
     async fn answering_server() -> (SocketAddr, Arc<AtomicUsize>) {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        answering_server_after(Duration::ZERO).await
+    }
+
+    /// [`answering_server`], answering each query `delay` after it came.
+    async fn answering_server_after(delay: Duration) -> (SocketAddr, Arc<AtomicUsize>) {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         let asked = Arc::new(AtomicUsize::new(0));
         let counted = asked.clone();
@@ -737,11 +844,139 @@ mod tests {
                 };
                 counted.fetch_add(1, Ordering::SeqCst);
                 let request = Message::from_vec(&buf[..n]).unwrap();
-                let answer = local_answer(&request, RecordType::A, &[SERVER_FOUND]);
-                let _ = socket.send_to(&answer.to_vec().unwrap(), peer).await;
+                let answer = local_answer(&request, RecordType::A, &[SERVER_FOUND]).to_vec().unwrap();
+                let socket = socket.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = socket.send_to(&answer, peer).await;
+                });
             }
         });
         (addr, asked)
+    }
+
+    /// Every query goes to DNS server "u" through an outbound other than the
+    /// plain direct one, so it is never answered by this computer's resolver.
+    struct GoesThrough(Arc<dyn Outbound>);
+
+    impl DnsRouter for GoesThrough {
+        fn route(&self, _client: IpAddr, _name: &str) -> Option<DnsRoute> {
+            Some(DnsRoute { upstream: "u".into(), outbound: self.0.clone(), client: None, system_fallback: false, blocked: false })
+        }
+    }
+
+    /// A handler whose DNS server "u" is at `server`, over UDP, with `router`.
+    fn handler_routed(server: SocketAddr, router: Arc<dyn DnsRouter>) -> DnsHandler {
+        let upstream =
+            DnsUpstreamConfig { id: "u".into(), protocol: DnsProtocol::Udp, address: server.to_string(), server_name: None, path: None };
+        let config = DnsConfig { default_upstream: "u".into(), upstreams: vec![upstream], ..DnsConfig::default() };
+        DnsHandler::new(DnsSettings::from_config(&config).unwrap(), router, None)
+    }
+
+    /// An outbound whose every connection is refused, as a proxy that is
+    /// down; counts the attempts.
+    #[derive(Debug)]
+    struct Refusing {
+        id: EgressId,
+        attempts: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Outbound for Refusing {
+        fn id(&self) -> &EgressId {
+            &self.id
+        }
+
+        async fn connect_tcp(&self, _target: &captun_core::TargetAddr) -> io::Result<captun_outbound::BoxStream> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+
+        async fn udp_session(&self) -> io::Result<Box<dyn captun_outbound::UdpSession>> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_be_reached_fails_at_once_for_devices_not_going_out_directly() {
+        let (server, _) = answering_server().await;
+        let proxy = Arc::new(Refusing { id: EgressId::new("proxy"), attempts: AtomicUsize::new(0) });
+        let h = handler_routed(server, Arc::new(GoesThrough(proxy.clone())));
+        for i in 0..MARK_AFTER {
+            assert_eq!(ask(&h, &format!("n{i}.test."), RecordType::A).await.response_code(), ResponseCode::ServFail);
+        }
+        assert_eq!(proxy.attempts.load(Ordering::SeqCst), MARK_AFTER);
+
+        // It counts as unreachable now: not tried, and no query waits for it.
+        for i in 0..5 {
+            assert_eq!(ask(&h, &format!("m{i}.test."), RecordType::A).await.response_code(), ResponseCode::ServFail);
+        }
+        assert_eq!(proxy.attempts.load(Ordering::SeqCst), MARK_AFTER, "not tried while it cannot be reached");
+
+        // Its turn to be tried again.
+        let mut reach = Reach::default();
+        let then = Instant::now().checked_sub(TRY_EVERY).unwrap();
+        for _ in 0..MARK_AFTER {
+            reach.failed(then);
+        }
+        lock(&h.reach).insert(("u".into(), "proxy".into()), reach);
+        ask(&h, "again.test.", RecordType::A).await;
+        assert_eq!(proxy.attempts.load(Ordering::SeqCst), MARK_AFTER + 1);
+    }
+
+    /// `count` queries have been waiting on DNS server "u" through
+    /// "direct", the server's last answer `since`.
+    fn waiting_since(h: &DnsHandler, count: usize, since: Instant) {
+        lock(&h.waiting).insert(("u".into(), "direct".into()), Waiting { count, since });
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stopped_answering_gets_a_quarter_of_the_places_at_most() {
+        let (server, asked) = answering_server().await;
+        let direct: Arc<dyn Outbound> = Arc::new(Direct::new(EgressId::new("direct"), None));
+        let through = handler_routed(server, Arc::new(GoesThrough(direct)));
+        let mut h = handler(server);
+        let lookups = counted_lookups(&mut h);
+        let stalled = Instant::now().checked_sub(STALLED_AFTER).unwrap();
+
+        // A quarter of the places wait on it, and it answered none for a while.
+        waiting_since(&through, MAX_WAITING_ON_STALLED, stalled);
+        let started = Instant::now();
+        assert_eq!(ask(&through, "a.test.", RecordType::A).await.response_code(), ResponseCode::ServFail);
+        assert!(started.elapsed() < Duration::from_secs(1), "told at once");
+        // A device that goes out directly gets this computer's answer.
+        waiting_since(&h, MAX_WAITING_ON_STALLED, stalled);
+        assert_eq!(answered_addrs(&ask(&h, "b.test.", RecordType::A).await), [FOUND]);
+        assert_eq!((asked.load(Ordering::SeqCst), lookups.load(Ordering::SeqCst)), (0, 1));
+
+        // Fewer waiting, or an answer lately: it is asked.
+        waiting_since(&through, MAX_WAITING_ON_STALLED - 1, stalled);
+        assert_eq!(answered_addrs(&ask(&through, "c.test.", RecordType::A).await), [SERVER_FOUND]);
+        waiting_since(&through, MAX_WAITING_ON_STALLED, Instant::now());
+        assert_eq!(answered_addrs(&ask(&through, "d.test.", RecordType::A).await), [SERVER_FOUND]);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        let via = ("u".to_owned(), "direct".to_owned());
+        assert_eq!(lock(&through.waiting)[&via].count, MAX_WAITING_ON_STALLED, "the ones asked no longer count");
+    }
+
+    #[tokio::test]
+    async fn queries_count_as_waiting_until_they_end() {
+        let (server, _) = answering_server_after(Duration::from_millis(500)).await;
+        let h = Arc::new(handler(server));
+        let asking: Vec<_> = (0..10u8)
+            .map(|i| {
+                let h = h.clone();
+                tokio::spawn(async move { ask_from(&h, device(10 + i), &format!("n{i}.test."), RecordType::A).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let via = ("u".to_owned(), "direct".to_owned());
+        assert_eq!(lock(&h.waiting)[&via].count, 10);
+        for asked in asking {
+            assert_eq!(answered_addrs(&asked.await.unwrap()), [SERVER_FOUND]);
+        }
+        assert!(lock(&h.waiting).is_empty(), "a server with none waiting is not kept");
     }
 
     fn device(i: u8) -> IpAddr {

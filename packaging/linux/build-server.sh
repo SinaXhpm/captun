@@ -48,6 +48,10 @@ LONG="Shares a computer's internet with the devices on its network cable, Wi-Fi
 # services on (only where systemd runs; in a container nothing is started).
 ACCOUNT='getent passwd captun >/dev/null || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin captun'
 START='if [ -d /run/systemd/system ]; then systemctl daemon-reload; systemctl enable --now captun.service captun-web.service || true; fi'
+# An upgrade starts the services that run again, from the new files (enable
+# --now would leave the old programs running); ones an admin stopped or
+# turned off stay so.
+RESTART='if [ -d /run/systemd/system ]; then systemctl daemon-reload; systemctl try-restart captun.service captun-web.service || true; fi'
 STOP='if [ -d /run/systemd/system ]; then systemctl disable --now captun-web.service captun.service || true; fi'
 RELOAD='if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi'
 
@@ -67,7 +71,8 @@ Conflicts: captun
 Description: $DESCRIPTION
  $LONG
 EOF
-printf '#!/bin/sh\nset -e\nif [ "$1" = configure ]; then\n  %s\n  %s\nfi\n' "$ACCOUNT" "$START" > "$STAGE/DEBIAN/postinst"
+# dpkg names the version being upgraded from in $2; a first install has none.
+printf '#!/bin/sh\nset -e\nif [ "$1" = configure ]; then\n  %s\n  if [ -n "$2" ]; then\n    %s\n  else\n    %s\n  fi\nfi\n' "$ACCOUNT" "$RESTART" "$START" > "$STAGE/DEBIAN/postinst"
 printf '#!/bin/sh\nset -e\nif [ "$1" = remove ]; then\n  %s\nfi\n' "$STOP" > "$STAGE/DEBIAN/prerm"
 printf '#!/bin/sh\nset -e\n%s\n' "$RELOAD" > "$STAGE/DEBIAN/postrm"
 chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/prerm" "$STAGE/DEBIAN/postrm"
@@ -111,7 +116,12 @@ cp -a $STAGE/. %{buildroot}/
 $ACCOUNT
 
 %post
-$START
+# rpm counts the copies installed once this one is: 2 or more on an upgrade.
+if [ \$1 -ge 2 ]; then
+  $RESTART
+else
+  $START
+fi
 
 %preun
 if [ \$1 -eq 0 ]; then

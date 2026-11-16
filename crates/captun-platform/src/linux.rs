@@ -9,7 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use captun_core::{ObservedClient, config::HotspotConfig};
-use tokio::{process::Command, time::timeout};
+use tokio::process::Command;
 
 use crate::{
     BackendState, HotspotBackend, HotspotError, PlatformNotes, StartOptions,
@@ -34,19 +34,20 @@ impl NetworkManagerHotspot {
 }
 
 /// Runs a tool with discrete arguments (never through a shell). A missing
-/// tool or a NetworkManager that is not running makes this way unavailable.
+/// tool, a NetworkManager that is not running or one that does not manage
+/// the adapter makes this way unavailable, so hostapd is tried.
 async fn run(program: &str, args: &[&str]) -> Result<String, HotspotError> {
-    let output = timeout(COMMAND_TIMEOUT, Command::new(program).args(args).kill_on_drop(true).output())
-        .await
-        .map_err(|_| HotspotError::Failed(format!("{program} timed out")))?
-        .map_err(|e| match e.kind() {
+    let output = crate::tools::output_within_async(Command::new(program).args(args), COMMAND_TIMEOUT).await.map_err(|e| {
+        match e.kind() {
             std::io::ErrorKind::NotFound => HotspotError::Unavailable(format!("{program} is not installed")),
+            std::io::ErrorKind::TimedOut => HotspotError::Failed(e.to_string()),
             _ => HotspotError::Failed(format!("cannot run {program}: {e}")),
-        })?;
+        }
+    })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("NetworkManager is not running") {
-            return Err(HotspotError::Unavailable("NetworkManager is not running".into()));
+        if let Some(why) = parse::nmcli_unavailable(&stderr) {
+            return Err(HotspotError::Unavailable(why.into()));
         }
         return Err(HotspotError::Failed(format!("{program} {}: {}", args.join(" "), stderr.trim())));
     }
@@ -90,7 +91,15 @@ impl HotspotBackend for NetworkManagerHotspot {
         let isolate_clients = options.isolate_clients;
         check_config(config)?;
         let device = match &config.interface {
-            Some(dev) => dev.clone(),
+            Some(dev) => {
+                // Only NetworkManager reads the keyfile: without it running
+                // (or installed), hostapd is tried instead.
+                let running = run("nmcli", &["-t", "-f", "RUNNING", "general"]).await?;
+                if running.trim() != "running" {
+                    return Err(HotspotError::Unavailable("NetworkManager is not running".into()));
+                }
+                dev.clone()
+            }
             None => first_wifi_device().await?,
         };
         let uuid = parse::uuid_v4();

@@ -32,8 +32,6 @@ const PREFIX_LEN: u8 = 24;
 const POOL_START: Ipv4Addr = Ipv4Addr::new(10, 74, 0, 10);
 const POOL_END: Ipv4Addr = Ipv4Addr::new(10, 74, 0, 200);
 const LEASE_MS: u64 = 60 * 60 * 1000;
-/// Handed out when Captun's resolver is off and the system has none to copy.
-const FALLBACK_DNS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 /// How often a DHCP request from an unknown MAC may read the station list
 /// again: often enough that a station's first DISCOVER is answered, rarely
 /// enough that a flood of made-up MACs cannot keep the reader busy.
@@ -141,15 +139,7 @@ fn dns_for_clients(dns_on_gateway: bool) -> Ipv4Addr {
     if dns_on_gateway {
         return GATEWAY;
     }
-    crate::iface::read_quietly(netdev::get_default_interface)
-        .and_then(Result::ok)
-        .and_then(|i| {
-            i.dns_servers.iter().find_map(|ip| match ip {
-                IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => Some(*v4),
-                _ => None,
-            })
-        })
-        .unwrap_or(FALLBACK_DNS)
+    crate::iface::system_dns_v4()
 }
 
 /// The leases to list, given the associated stations (when they could be

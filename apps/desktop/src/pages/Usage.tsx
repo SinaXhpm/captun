@@ -11,7 +11,7 @@ import { loadMakers, makerOf } from "../devices";
 import { formatBytes } from "../format";
 import { useNav } from "../nav";
 import { useClients, useServiceCore } from "../service";
-import type { ClientView, MacAddr, UsageReport } from "../types";
+import type { ClientView, DeviceUsage, MacAddr, UsageBytes, UsageReport } from "../types";
 
 type Period = "today" | "7d" | "30d" | "month" | "custom";
 
@@ -106,6 +106,37 @@ function stamp(ms: number, hourly: boolean): string {
 }
 
 /** What each device used over the span, the most first, with every device together last. */
+/** Stretches asked for at once when each device's are wanted: a year of
+ * days for hundreds of devices would not fit in one answer. */
+const STRETCHES_AT_ONCE = 31;
+
+/** The data use over `bounds`, asked for in parts of at most
+ * [STRETCHES_AT_ONCE] stretches when each device's are wanted, and joined. */
+async function usageInParts(bounds: number[], device: MacAddr | null, byDevice: boolean): Promise<UsageReport> {
+  if (!byDevice || bounds.length <= STRETCHES_AT_ONCE + 1) return api.getUsage(bounds, device, byDevice);
+  const stretches = bounds.length - 1;
+  const joined: UsageReport = { buckets: [], devices: [], kept_since_ms: null, series: [] };
+  const totals = new Map<MacAddr, DeviceUsage>();
+  const series = new Map<MacAddr, UsageBytes[]>();
+  for (let start = 0; start < stretches; start += STRETCHES_AT_ONCE) {
+    const part = await api.getUsage(bounds.slice(start, Math.min(start + STRETCHES_AT_ONCE, stretches) + 1), device, true);
+    joined.kept_since_ms = part.kept_since_ms;
+    joined.buckets.push(...part.buckets);
+    for (const d of part.devices) {
+      const total = totals.get(d.mac) ?? { mac: d.mac, down: 0, up: 0 };
+      totals.set(d.mac, { mac: d.mac, down: total.down + d.down, up: total.up + d.up });
+    }
+    for (const s of part.series ?? []) {
+      const all = series.get(s.mac) ?? Array.from({ length: stretches }, () => ({ down: 0, up: 0 }));
+      s.buckets.forEach((b, i) => (all[start + i] = b));
+      series.set(s.mac, all);
+    }
+  }
+  joined.devices = [...totals.values()].sort((a, b) => b.down + b.up - (a.down + a.up) || a.mac.localeCompare(b.mac));
+  joined.series = [...series.entries()].map(([mac, buckets]) => ({ mac, buckets })).sort((a, b) => a.mac.localeCompare(b.mac));
+  return joined;
+}
+
 function totalsCsv(report: UsageReport, name: (mac: MacAddr) => string): string {
   const header = ["Device", "Hardware address", "Maker", "Downloaded (MB)", "Uploaded (MB)", "Together (MB)"];
   const rows = report.devices.map((d) => [name(d.mac), d.mac, makerOf(d.mac) ?? "", mb(d.down), mb(d.up), mb(d.down + d.up)]);
@@ -163,24 +194,31 @@ export function Usage() {
   // `day` is there to work the spans out again after midnight.
   const span = useMemo(() => spanOf(period, from, to, new Date(day + "T12:00")), [period, from, to, day]);
 
+  // One question at a time: a long span of a busy network can take a while
+  // to add up, and a second must not start behind it.
+  const loading = useRef(false);
   const load = useCallback(async () => {
     setDay(dateValue(new Date()));
-    if (!span) return;
+    if (!span || loading.current) return;
+    loading.current = true;
     try {
       setReport(await api.getUsage(span.bounds, device === "" ? null : device));
       setError(null);
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      loading.current = false;
     }
   }, [span, device]);
 
   useEffect(() => {
     if (!connected) return;
     void load();
-    // Fresh numbers twice a minute while the page is open.
-    const timer = window.setInterval(() => void load(), 30_000);
+    // Fresh numbers twice a minute while the page is open; for a span of
+    // days, whose past hardly moves, every five minutes.
+    const timer = window.setInterval(() => void load(), span?.hourly === false ? 300_000 : 30_000);
     return () => window.clearInterval(timer);
-  }, [connected, load]);
+  }, [connected, load, span?.hourly]);
 
   const byMac = useMemo(() => new Map(clients.map((c) => [c.mac, c])), [clients]);
   const name = (mac: MacAddr) => {
@@ -200,7 +238,7 @@ export function Usage() {
   const exportCsv = async (kind: "totals" | "stretches") => {
     if (!span) return;
     try {
-      const [fresh] = await Promise.all([api.getUsage(span.bounds, device === "" ? null : device, kind === "stretches"), loadMakers()]);
+      const [fresh] = await Promise.all([usageInParts(span.bounds, device === "" ? null : device, kind === "stretches"), loadMakers()]);
       const text = kind === "totals" ? totalsCsv(fresh, name) : stretchesCsv(span, fresh, name);
       const first = dateValue(new Date(span.bounds[0]!));
       const last = dateValue(new Date(span.bounds[span.bounds.length - 1]! - 1));

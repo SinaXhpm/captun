@@ -219,6 +219,7 @@ export const api = {
 const webHandlers = {
   connection: new Set<(status: ConnectionStatus) => void>(),
   ipc: new Set<(event: IpcEvent) => void>(),
+  resumed: new Set<() => void>(),
 };
 let stream: EventSource | null = null;
 
@@ -226,6 +227,14 @@ function openStream() {
   if (stream || (webHandlers.connection.size === 0 && webHandlers.ipc.size === 0)) return;
   const source = new EventSource("/api/events");
   stream = source;
+  let opened = false;
+  source.addEventListener("open", () => {
+    // Opened again by the browser after it dropped: the web version ends a
+    // stream that falls behind, and a network can cut one. Whatever was
+    // sent meanwhile never came. The first event on it is "connection".
+    if (opened) webHandlers.resumed.forEach((h) => h());
+    opened = true;
+  });
   source.addEventListener("connection", (e) => {
     const status = JSON.parse((e as MessageEvent<string>).data) as ConnectionStatus;
     webHandlers.connection.forEach((h) => h(status));
@@ -270,4 +279,16 @@ export function onWebAccess(handler: () => void): Promise<Unlisten> {
 export function onIpcEvent(handler: (event: IpcEvent) => void): Promise<Unlisten> {
   if (isWeb) return webListen(webHandlers.ipc, handler);
   return listen<IpcEvent>("ipc-event", (e) => handler(e.payload));
+}
+
+/**
+ * Told when the web version's event stream opened again after it dropped,
+ * just before its first event (a "connection" one): events sent meanwhile
+ * were missed, so what they keep current has to be asked for again. Never
+ * in the native app, whose events do not go through such a stream.
+ */
+export function onEventsResumed(handler: () => void): Unlisten {
+  if (!isWeb) return () => {};
+  webHandlers.resumed.add(handler);
+  return () => void webHandlers.resumed.delete(handler);
 }

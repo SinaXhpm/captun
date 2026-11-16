@@ -17,7 +17,7 @@ use std::{
 
 use captun_core::{
     Config, MacAddr,
-    config::{QuotaPeriod, Weekday},
+    config::{Quota, QuotaPeriod, Weekday},
 };
 use captun_engine::CounterSnapshot;
 use captun_ipc::{DeviceSeries, DeviceUsage, ErrorCode, IpcError, QuotaUse, UsageBytes, UsageReport};
@@ -48,6 +48,7 @@ pub(crate) const MAX_BOUNDS: usize = 2_000;
 /// Reads the counters every few seconds for as long as the service runs,
 /// and saves what it counted now and then.
 pub(crate) async fn run(hub: Arc<Hub>) {
+    tell_time_zone();
     let mut ticker = interval(EVERY);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut readings = 0u32;
@@ -66,6 +67,37 @@ pub(crate) async fn run(hub: Arc<Hub>) {
         // A pause that ended lets its device back in within moments.
         hub.check_pauses();
     }
+}
+
+/// Says which local time the days, internet hours, rule times and
+/// allowances follow, and warns where the system cannot say: they then
+/// follow UTC (a container without time zone data, say).
+fn tell_time_zone() {
+    let offset = Local::now().offset().to_string();
+    if let Some(why) = missing_time_zone() {
+        warn!("{why}: internet hours, rule times and when allowances start over follow UTC. Set this system's time zone (timedatectl, or TZ with the tzdata package in a container).");
+    }
+    info!(utc_offset = %offset, "local time");
+}
+
+/// Why the system's local time zone cannot be known, if it cannot.
+#[cfg(unix)]
+fn missing_time_zone() -> Option<String> {
+    let tz = std::env::var("TZ").ok().filter(|tz| !tz.is_empty());
+    match tz.as_deref() {
+        // A name that needs the zone files: they must be there.
+        Some(name) if name.contains('/') && !name.starts_with(':') && !name.starts_with('/') => {
+            let file = Path::new("/usr/share/zoneinfo").join(name);
+            (!file.exists()).then(|| format!("the time zone TZ={name} names is not on this system ({} is missing)", file.display()))
+        }
+        Some(_) => None,
+        None => (!Path::new("/etc/localtime").exists()).then(|| "this system has no time zone set (no TZ, no /etc/localtime)".to_owned()),
+    }
+}
+
+#[cfg(not(unix))]
+fn missing_time_zone() -> Option<String> {
+    None
 }
 
 /// The devices `config` has paused at `now_ms`: their pause has not ended.
@@ -111,12 +143,20 @@ struct DayFile {
 /// What a device used in one period of each kind, toward its allowance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Counted {
-    /// Where the period started (ms since the epoch); the period it counts.
+    /// Where the period started (ms since the epoch), as worked out in the
+    /// time zone of the day. Kept for older versions; [`Self::from_day`] says
+    /// which period it is.
     since: i64,
     /// Bytes used in it, download and upload together.
     used: u64,
     /// Bytes given on top of the allowance for it.
     extra: u64,
+    /// The local date the period started on (days from the common era), so
+    /// a change of time zone keeps the period it is in: told apart by the
+    /// moment it started, every period would start over. `None` for the
+    /// allowance that never starts over, and in files from before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_day: Option<i32>,
 }
 
 /// What a device used in the current day, week and month, and since its
@@ -152,15 +192,39 @@ struct Starts {
     next_day: i64,
     next_week: i64,
     next_month: i64,
+    /// The local dates they started on (days from the common era).
+    day_date: i32,
+    week_date: i32,
+    month_date: i32,
+}
+
+/// Which period of a kind a count is for: where it started, the local date
+/// that tells it apart, and when the next starts (none never does).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Period {
+    since: i64,
+    from_day: Option<i32>,
+    next: Option<i64>,
+}
+
+impl Period {
+    fn holds(self, counted: &Counted) -> bool {
+        counted.from_day == self.from_day
+    }
+
+    fn fresh(self) -> Counted {
+        Counted { since: self.since, used: 0, extra: 0, from_day: self.from_day }
+    }
 }
 
 impl Starts {
-    fn of(every: QuotaPeriod, starts: &Starts) -> (i64, Option<i64>) {
+    fn of(every: QuotaPeriod, starts: &Starts) -> Period {
+        let period = |since, from_day, next| Period { since, from_day: Some(from_day), next: Some(next) };
         match every {
-            QuotaPeriod::Day => (starts.day, Some(starts.next_day)),
-            QuotaPeriod::Week => (starts.week, Some(starts.next_week)),
-            QuotaPeriod::Month => (starts.month, Some(starts.next_month)),
-            QuotaPeriod::Total => (0, None),
+            QuotaPeriod::Day => period(starts.day, starts.day_date, starts.next_day),
+            QuotaPeriod::Week => period(starts.week, starts.week_date, starts.next_week),
+            QuotaPeriod::Month => period(starts.month, starts.month_date, starts.next_month),
+            QuotaPeriod::Total => Period { since: 0, from_day: None, next: None },
         }
     }
 }
@@ -203,6 +267,9 @@ fn starts<Tz: TimeZone>(tz: &Tz, now_ms: i64, week_starts: Weekday) -> Starts {
         next_day: day_start(tz, today + Days::new(1)),
         next_week: day_start(tz, week + Days::new(7)),
         next_month: day_start(tz, month + Months::new(1)),
+        day_date: today.num_days_from_ce(),
+        week_date: week.num_days_from_ce(),
+        month_date: month.num_days_from_ce(),
     }
 }
 
@@ -242,7 +309,16 @@ impl Usage {
     pub(crate) fn open<Tz: TimeZone>(dir: Option<PathBuf>, tz: &Tz, now_ms: i64) -> Self {
         let day = local(tz, now_ms).map_or_else(NaiveDate::default, |t| t.date_naive());
         let hours = dir.as_deref().map(|dir| read_day(dir, day)).unwrap_or_default();
-        let periods = dir.as_deref().map(read_periods).unwrap_or_default();
+        let mut periods: HashMap<MacAddr, Periods> = dir.as_deref().map(read_periods).unwrap_or_default();
+        // Files from before periods carried their local date: it is where
+        // they started, in the time zone of now.
+        for periods in periods.values_mut() {
+            for counted in [&mut periods.day, &mut periods.week, &mut periods.month] {
+                if counted.from_day.is_none() && counted.since != 0 {
+                    counted.from_day = local(tz, counted.since).map(|t| t.date_naive().num_days_from_ce());
+                }
+            }
+        }
         Self { dir, last: HashMap::new(), day, hours, periods, unsaved: false, unshown: false }
     }
 
@@ -265,7 +341,7 @@ impl Usage {
             None
         } else {
             let hours = std::mem::take(&mut self.hours);
-            let finished = self.dir.clone().map(|dir| FinishedDay { dir, day: self.day, hours });
+            let finished = self.dir.clone().map(|dir| FinishedDay { dir, day: self.day, next: today, hours });
             self.day = today;
             // The clock may have gone back to a day already kept.
             self.hours = self.dir.as_deref().map(|dir| read_day(dir, today)).unwrap_or_default();
@@ -284,15 +360,11 @@ impl Usage {
             }
             self.hours.entry(hour).or_default().entry(mac).or_default().add(used);
             let periods = self.periods.entry(mac).or_default();
-            for (every, since) in [
-                (QuotaPeriod::Day, starts.day),
-                (QuotaPeriod::Week, starts.week),
-                (QuotaPeriod::Month, starts.month),
-                (QuotaPeriod::Total, 0),
-            ] {
+            for every in [QuotaPeriod::Day, QuotaPeriod::Week, QuotaPeriod::Month, QuotaPeriod::Total] {
+                let period = Starts::of(every, &starts);
                 let counted = periods.get_mut(every);
-                if counted.since != since && every != QuotaPeriod::Total {
-                    *counted = Counted { since, used: 0, extra: 0 };
+                if !period.holds(counted) {
+                    *counted = period.fresh();
                 }
                 counted.used = counted.used.saturating_add(used.total());
             }
@@ -306,8 +378,8 @@ impl Usage {
 
     /// The counted use of `mac` in the period `every` holding `now_ms`:
     /// nothing for a period that has not been counted in yet.
-    fn counted<Tz: TimeZone>(&self, mac: &MacAddr, every: QuotaPeriod, tz: &Tz, now_ms: i64, week_starts: Weekday) -> (Counted, Option<i64>) {
-        let (since, next) = Starts::of(every, &starts(tz, now_ms, week_starts));
+    fn counted(&self, mac: &MacAddr, every: QuotaPeriod, starts: &Starts) -> (Counted, Period) {
+        let period = Starts::of(every, starts);
         let counted = self.periods.get(mac).map(|p| match every {
             QuotaPeriod::Day => p.day,
             QuotaPeriod::Week => p.week,
@@ -315,32 +387,57 @@ impl Usage {
             QuotaPeriod::Total => p.total,
         });
         match counted {
-            Some(counted) if counted.since == since => (counted, next),
-            _ => (Counted { since, used: 0, extra: 0 }, next),
+            Some(counted) if period.holds(&counted) => (counted, period),
+            _ => (period.fresh(), period),
         }
     }
 
-    /// How `mac`'s allowance stands, if `config` gives it one.
-    pub(crate) fn quota_use<Tz: TimeZone>(&self, config: &Config, mac: &MacAddr, tz: &Tz, now_ms: i64) -> Option<QuotaUse> {
-        let quota = config.quota_for(mac)?;
-        let (counted, next) = self.counted(mac, quota.every, tz, now_ms, config.network.week_starts);
+    /// How `mac`'s allowance `quota` stands in the periods of `starts`.
+    fn standing(&self, quota: Quota, mac: &MacAddr, starts: &Starts) -> QuotaUse {
+        let (counted, period) = self.counted(mac, quota.every, starts);
         let allowed = quota.bytes().saturating_add(counted.extra);
-        Some(QuotaUse {
+        QuotaUse {
             quota,
             used: counted.used,
             allowed,
             over: counted.used >= allowed,
-            resets_at_ms: next.and_then(|ms| u64::try_from(ms).ok()),
-        })
+            resets_at_ms: period.next.and_then(|ms| u64::try_from(ms).ok()),
+        }
+    }
+
+    /// How `mac`'s allowance stands, if `config` gives it one.
+    #[cfg(test)]
+    pub(crate) fn quota_use<Tz: TimeZone>(&self, config: &Config, mac: &MacAddr, tz: &Tz, now_ms: i64) -> Option<QuotaUse> {
+        let quota = config.quota_for(mac)?;
+        Some(self.standing(quota, mac, &starts(tz, now_ms, config.network.week_starts)))
+    }
+
+    /// [`Self::quota_use`] for many devices at once, each looked up once.
+    pub(crate) fn quota_uses<Tz: TimeZone>(&self, config: &Config, macs: &[MacAddr], tz: &Tz, now_ms: i64) -> HashMap<MacAddr, QuotaUse> {
+        if !config.has_quotas() {
+            return HashMap::new();
+        }
+        let profiles = config.profiles();
+        let starts = starts(tz, now_ms, config.network.week_starts);
+        macs.iter()
+            .filter_map(|mac| Some((*mac, self.standing(config.quota_of(profiles.get(mac).copied())?, mac, &starts))))
+            .collect()
     }
 
     /// Every device that used up its allowance, with the speed it is slowed
     /// to (none: cut off). Only devices that used anything can be in it.
     pub(crate) fn over_quota<Tz: TimeZone>(&self, config: &Config, tz: &Tz, now_ms: i64) -> HashMap<MacAddr, Option<u64>> {
+        // Read every few seconds over every device remembered: each one's
+        // allowance is looked up once, and not at all when nobody has one.
+        if !config.has_quotas() {
+            return HashMap::new();
+        }
+        let profiles = config.profiles();
+        let starts = starts(tz, now_ms, config.network.week_starts);
         self.periods
             .keys()
             .filter_map(|mac| {
-                let used = self.quota_use(config, mac, tz, now_ms)?;
+                let used = self.standing(config.quota_of(profiles.get(mac).copied())?, mac, &starts);
                 used.over.then_some((*mac, used.quota.then_kbps))
             })
             .collect()
@@ -351,15 +448,15 @@ impl Usage {
     /// from now on).
     pub(crate) fn reset<Tz: TimeZone>(&mut self, config: &Config, mac: MacAddr, tz: &Tz, now_ms: i64) {
         let Some(quota) = config.quota_for(&mac) else { return };
-        let (since, _) = Starts::of(quota.every, &starts(tz, now_ms, config.network.week_starts));
-        *self.periods.entry(mac).or_default().get_mut(quota.every) = Counted { since, used: 0, extra: 0 };
+        let period = Starts::of(quota.every, &starts(tz, now_ms, config.network.week_starts));
+        *self.periods.entry(mac).or_default().get_mut(quota.every) = period.fresh();
         self.unsaved = true;
     }
 
     /// Gives `mac` `bytes` more in the current period of its allowance.
     pub(crate) fn add<Tz: TimeZone>(&mut self, config: &Config, mac: MacAddr, bytes: u64, tz: &Tz, now_ms: i64) {
         let Some(quota) = config.quota_for(&mac) else { return };
-        let (counted, _) = self.counted(&mac, quota.every, tz, now_ms, config.network.week_starts);
+        let (counted, _) = self.counted(&mac, quota.every, &starts(tz, now_ms, config.network.week_starts));
         let extra = counted.extra.saturating_add(bytes);
         *self.periods.entry(mac).or_default().get_mut(quota.every) = Counted { extra, ..counted };
         self.unsaved = true;
@@ -370,8 +467,10 @@ impl Usage {
     /// phones that make up a new address on every visit do not pile up.
     pub(crate) fn forget_idle(&mut self, config: &Config, now_ms: i64) {
         let before = self.periods.len();
+        let profiles = config.profiles();
         self.periods.retain(|mac, periods| {
-            periods.last_ms > now_ms - FORGET_AFTER_MS || config.quota_for(mac).is_some_and(|q| q.every == QuotaPeriod::Total)
+            periods.last_ms > now_ms - FORGET_AFTER_MS
+                || config.quota_of(profiles.get(mac).copied()).is_some_and(|q| q.every == QuotaPeriod::Total)
         });
         if self.periods.len() != before {
             self.unsaved = true;
@@ -404,16 +503,30 @@ impl Usage {
 pub(crate) struct FinishedDay {
     dir: PathBuf,
     day: NaiveDate,
+    /// The day counted from now on: the next, unless the clock jumped.
+    next: NaiveDate,
     hours: Hours,
 }
 
 impl FinishedDay {
-    /// Writes the day's file, and deletes files past [`KEEP_DAYS`].
+    /// Whether the day ended as days do, at midnight into the next, and not
+    /// by the clock jumping: only then has time really passed for devices
+    /// to be forgotten as idle.
+    pub(crate) fn ended_at_midnight(&self) -> bool {
+        self.day.succ_opt() == Some(self.next)
+    }
+
+    /// Writes the day's file, and deletes files past [`KEEP_DAYS`]: counted
+    /// from the earlier of the two days, so a clock that ran far ahead and
+    /// came back never takes the kept history with it.
     pub(crate) fn save(self) {
-        if let Err(e) = write_json(&day_file(&self.dir, self.day), &DayFile { hours: self.hours }) {
-            warn!("cannot save the data use of {}: {e}", self.day);
+        let file = day_file(&self.dir, self.day);
+        match write_json(&file, &DayFile { hours: self.hours }) {
+            // Its day is over: no copy from before is needed beside it.
+            Ok(()) => drop(fs::remove_file(previous(&file))),
+            Err(e) => warn!("cannot save the data use of {}: {e}", self.day),
         }
-        prune(&self.dir, self.day);
+        prune(&self.dir, self.day.min(self.next));
     }
 }
 
@@ -462,7 +575,32 @@ impl Sources {
         };
         // An hour that starts before the first day can still end in it.
         let mut day = first_day.pred_opt().unwrap_or(first_day);
+        let bucket = |ms: i64| bounds.partition_point(|&b| b <= ms) - 1;
         while day <= last_day {
+            let today = self.today.as_ref().is_some_and(|(today, _)| *today == day);
+            // A past day inside one stretch needs only each device's total:
+            // kept from the last question, so a long span is not read again.
+            let (start, next) = (day_start(tz, day), day.succ_opt().map(|d| day_start(tz, d)));
+            if let (false, Some(dir), Some(next)) = (today, self.dir.as_deref(), next)
+                && start >= first
+                && next <= end
+                && bucket(start) == bucket(next - 1)
+            {
+                let index = bucket(start);
+                for (mac, &bytes) in day_totals(dir, day).iter() {
+                    if device.is_some_and(|d| d != *mac) {
+                        continue;
+                    }
+                    buckets[index].add(bytes);
+                    devices.entry(*mac).or_default().add(bytes);
+                    if by_device {
+                        series.entry(*mac).or_insert_with(|| vec![Bytes::default(); bounds.len() - 1])[index].add(bytes);
+                    }
+                }
+                let Some(following) = day.succ_opt() else { break };
+                day = following;
+                continue;
+            }
             let hours = match &self.today {
                 Some((today, hours)) if *today == day => hours.clone(),
                 _ => self.dir.as_deref().map(|dir| read_day(dir, day)).unwrap_or_default(),
@@ -512,7 +650,7 @@ impl Hub {
         let (finished, over) = {
             let mut usage = lock(&self.usage);
             let finished = usage.record(&readings, &Local, now, config.network.week_starts);
-            if finished.is_some() {
+            if finished.as_ref().is_some_and(FinishedDay::ended_at_midnight) {
                 usage.forget_idle(&config, now);
             }
             (finished, usage.over_quota(&config, &Local, now))
@@ -557,10 +695,7 @@ impl Hub {
         if !self.has_listeners() {
             return;
         }
-        let config = self.config();
-        let any = config.network.device_quota.is_some()
-            || config.groups.iter().any(|g| g.quota.is_some())
-            || config.clients.iter().any(|c| c.quota.is_some());
+        let any = self.config().has_quotas();
         if lock(&self.usage).take_unshown() && any {
             self.broadcast_clients();
         }
@@ -576,11 +711,6 @@ impl Hub {
         info!("a device's pause ended");
         self.refresh_policy();
         self.broadcast_clients();
-    }
-
-    /// How `mac`'s allowance stands now, for the device list.
-    pub(crate) fn quota_use(&self, config: &Config, mac: &MacAddr) -> Option<QuotaUse> {
-        lock(&self.usage).quota_use(config, mac, &Local, now_ms())
     }
 
     /// What was used between each two neighbouring `bounds`, by `device` or
@@ -648,39 +778,101 @@ fn read_day(dir: &Path, day: NaiveDate) -> Hours {
     read_json::<DayFile>(&day_file(dir, day)).map(|file| file.hours).unwrap_or_default()
 }
 
+/// Each device's total on a past `day`, from its file: kept for the next
+/// question while the file stays as it was (a day saved again, after the
+/// clock went back, is read again). A few KiB a day, even for a busy network.
+fn day_totals(dir: &Path, day: NaiveDate) -> Arc<HashMap<MacAddr, Bytes>> {
+    type Kept = HashMap<(PathBuf, NaiveDate), (Option<SystemTime>, Arc<HashMap<MacAddr, Bytes>>)>;
+    static KEPT: std::sync::LazyLock<std::sync::Mutex<Kept>> = std::sync::LazyLock::new(Default::default);
+    /// More than a year of days, kept at most.
+    const KEPT_DAYS: usize = 1_024;
+    let file = day_file(dir, day);
+    let modified = fs::metadata(&file).and_then(|m| m.modified()).ok();
+    let key = (dir.to_path_buf(), day);
+    if let Some((when, totals)) = lock(&KEPT).get(&key)
+        && *when == modified
+    {
+        return totals.clone();
+    }
+    let mut totals: HashMap<MacAddr, Bytes> = HashMap::new();
+    for used in read_day(dir, day).values() {
+        for (mac, &bytes) in used {
+            totals.entry(*mac).or_default().add(bytes);
+        }
+    }
+    let totals = Arc::new(totals);
+    let mut kept = lock(&KEPT);
+    if kept.len() >= KEPT_DAYS {
+        kept.clear();
+    }
+    kept.insert(key, (modified, totals.clone()));
+    totals
+}
+
 fn read_periods(dir: &Path) -> HashMap<MacAddr, Periods> {
     read_json(&periods_file(dir)).unwrap_or_default()
 }
 
 /// A file's contents, or nothing when it is not there. One that cannot be
-/// read is renamed aside (`.bad`), so the next save does not lose it too.
+/// read is renamed aside (`.bad`), so the next save does not lose it too,
+/// and the copy kept from the save before ([`write_json`]) is read instead.
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let text = match fs::read(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            warn!("cannot read {}: {e}", path.display());
-            return None;
-        }
-    };
-    match serde_json::from_slice(&text) {
-        Ok(value) => Some(value),
-        Err(e) => {
-            warn!("{} is damaged ({e}); it is set aside and counting starts afresh", path.display());
+    match read_one(path) {
+        Ok(value) => value,
+        Err(why) => {
+            let earlier = read_one(&previous(path)).ok().flatten();
+            let what = if earlier.is_some() { "the copy from the save before is used" } else { "counting starts afresh" };
+            warn!("{} {why}; it is set aside and {what}", path.display());
             let _ = fs::rename(path, path.with_extension("json.bad"));
-            None
+            earlier
         }
     }
 }
 
-/// Writes atomically: a crash never leaves half a file.
+/// One file's contents: none when it is not there, an error saying what is
+/// wrong with it otherwise.
+fn read_one<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
+    let text = match fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot be read ({e})")),
+    };
+    serde_json::from_slice(&text).map(Some).map_err(|e| format!("is damaged ({e})"))
+}
+
+/// Where the copy of `path` from the save before is kept.
+fn previous(path: &Path) -> PathBuf {
+    path.with_extension("json.prev")
+}
+
+/// Writes atomically and durably: the new contents reach the disk before
+/// they take the old file's place, so a crash or a power cut leaves either
+/// the old file or the new one, never an empty one. The old one stays
+/// beside it as the copy from the save before.
 fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
+    use std::io::Write;
+    let dir = path.parent();
+    if let Some(dir) = dir {
         fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec(value).map_err(io::Error::other)?)?;
-    fs::rename(&tmp, path)
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec(value).map_err(io::Error::other)?)?;
+        file.sync_all()?;
+    }
+    match fs::rename(path, previous(path)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::rename(&tmp, path)?;
+    // The renames themselves reach the disk with the folder.
+    #[cfg(unix)]
+    if let Some(dir) = dir {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The days kept, by their files' names.
@@ -704,7 +896,9 @@ fn oldest_day(dir: &Path) -> Option<NaiveDate> {
 fn prune(dir: &Path, today: NaiveDate) {
     let Some(oldest) = today.checked_sub_days(Days::new(KEEP_DAYS)) else { return };
     for day in days(dir).into_iter().filter(|day| *day < oldest) {
-        let _ = fs::remove_file(day_file(dir, day));
+        let file = day_file(dir, day);
+        let _ = fs::remove_file(previous(&file));
+        let _ = fs::remove_file(file);
     }
 }
 
@@ -940,6 +1134,91 @@ mod tests {
         assert!(!day_file(&dir, old).exists());
         assert!(day_file(&dir, kept).exists());
         assert!(dir.join("allowances.json").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_damaged_allowances_file_gives_way_to_the_copy_from_the_save_before() {
+        let tz = tehran();
+        let dir = temp_dir("previous");
+        let now = at(&tz, 13, 9, 0);
+        let config = with_quota(1, QuotaPeriod::Total, None);
+        let mut usage = Usage::open(Some(dir.clone()), &tz, now);
+        usage.record(&[reading(1, 500_000, 0)], &tz, now, Weekday::Mon);
+        usage.take_saving().unwrap().write();
+        usage.record(&[reading(1, 600_000, 0)], &tz, now + 5_000, Weekday::Mon);
+        usage.take_saving().unwrap().write();
+        assert!(previous(&periods_file(&dir)).exists());
+
+        // What a power cut can leave of the newest file.
+        fs::write(periods_file(&dir), [0u8; 64]).unwrap();
+        let again = Usage::open(Some(dir.clone()), &tz, now);
+        assert_eq!(again.quota_use(&config, &mac(1), &tz, now).unwrap().used, 500_000, "the save before, not nothing");
+        assert!(periods_file(&dir).with_extension("json.bad").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_change_of_time_zone_keeps_the_period_and_its_use() {
+        let tehran = tehran();
+        let utc = FixedOffset::east_opt(0).unwrap();
+        // 09:00 in Tehran is 05:30 UTC: the same date in both.
+        let now = at(&tehran, 13, 9, 0);
+        let mut config = with_quota(1, QuotaPeriod::Day, None);
+        let mut usage = Usage::open(None, &tehran, now);
+        usage.record(&[reading(1, 700_000, 0)], &tehran, now, Weekday::Mon);
+        usage.add(&config, mac(1), 100, &tehran, now);
+        let later = now + 60_000;
+        let standing = usage.quota_use(&config, &mac(1), &utc, later).unwrap();
+        assert_eq!((standing.used, standing.allowed), (700_000, MB + 100), "still today's use and extra");
+        usage.record(&[reading(1, 800_000, 0)], &utc, later, Weekday::Mon);
+        assert_eq!(usage.quota_use(&config, &mac(1), &utc, later).unwrap().used, 800_000);
+        // The next local day still starts it over.
+        config.network.week_starts = Weekday::Mon;
+        let tomorrow = at(&utc, 14, 1, 0);
+        assert_eq!(usage.quota_use(&config, &mac(1), &utc, tomorrow).unwrap().used, 0);
+    }
+
+    #[test]
+    fn allowances_saved_before_periods_carried_their_date_still_count() {
+        let tz = tehran();
+        let dir = temp_dir("older");
+        fs::create_dir_all(&dir).unwrap();
+        let now = at(&tz, 13, 9, 0);
+        let day = starts(&tz, now, Weekday::Mon).day;
+        let older = format!(
+            r#"{{"{}":{{"day":{{"since":{day},"used":4000,"extra":0}},"week":{{"since":0,"used":0,"extra":0}},"month":{{"since":0,"used":0,"extra":0}},"total":{{"since":0,"used":4000,"extra":0}},"last_ms":{now}}}}}"#,
+            mac(1)
+        );
+        fs::write(periods_file(&dir), older).unwrap();
+        let usage = Usage::open(Some(dir.clone()), &tz, now);
+        let config = with_quota(1, QuotaPeriod::Day, None);
+        assert_eq!(usage.quota_use(&config, &mac(1), &tz, now).unwrap().used, 4000);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_clock_that_ran_far_ahead_and_came_back_keeps_the_history_and_the_devices() {
+        let tz = tehran();
+        let dir = temp_dir("jump");
+        let now = at(&tz, 13, 9, 0);
+        let mut usage = Usage::open(Some(dir.clone()), &tz, now);
+        usage.record(&[reading(1, 1_000, 0)], &tz, now, Weekday::Mon);
+        usage.take_saving().unwrap().write();
+        // Two years ahead, then back.
+        let ahead = now + 2 * 365 * 86_400_000;
+        let away = usage.record(&[reading(1, 2_000, 0)], &tz, ahead, Weekday::Mon).unwrap();
+        assert!(!away.ended_at_midnight());
+        away.save();
+        let back = usage.record(&[reading(1, 3_000, 0)], &tz, now + 60_000, Weekday::Mon).unwrap();
+        assert!(!back.ended_at_midnight());
+        back.save();
+        assert!(day_file(&dir, NaiveDate::from_ymd_opt(2026, 11, 13).unwrap()).exists(), "today's hours are kept");
+        // A real midnight does count as one.
+        let _ = fs::remove_dir_all(&dir);
+        let mut usage = Usage::open(Some(dir.clone()), &tz, now);
+        usage.record(&[reading(1, 1_000, 0)], &tz, now, Weekday::Mon);
+        assert!(usage.record(&[reading(1, 1_500, 0)], &tz, at(&tz, 14, 0, 5), Weekday::Mon).unwrap().ended_at_midnight());
         let _ = fs::remove_dir_all(dir);
     }
 }

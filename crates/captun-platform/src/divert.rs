@@ -42,6 +42,7 @@ use std::{
     },
     task::{Context, Poll},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use ipnet::{IpNet, Ipv4Net};
@@ -106,6 +107,46 @@ struct Shared {
     dropped: AtomicU64,
     /// Set once the driver has refused a larger queue, so that is said once.
     queue_refused: AtomicBool,
+    /// Set when a capture thread stopped on receive errors that went on too
+    /// long (see [`BROKEN_AFTER`]): that network's devices are cut off until
+    /// the capture is opened again.
+    broken: AtomicBool,
+}
+
+/// After a receive error, a capture thread tries again after this wait,
+/// doubled after each error that follows, up to the most: a passing fault
+/// costs a few milliseconds, a lasting one no busy loop.
+const RETRY_FIRST: Duration = Duration::from_millis(10);
+const RETRY_MOST: Duration = Duration::from_secs(1);
+/// Receive errors this long in a row mean the capture is broken: the thread
+/// stops and says so, and the service opens the capture again.
+const BROKEN_AFTER: Duration = Duration::from_secs(30);
+/// What a receive gets once the handle was shut down and its packets were
+/// taken (`ERROR_NO_DATA`): the network stopped being captured.
+const ERROR_NO_DATA: i32 = 232;
+
+/// A capture thread's run of receive errors.
+#[derive(Debug)]
+struct Failing {
+    since: Instant,
+    wait: Duration,
+}
+
+impl Failing {
+    fn new(since: Instant) -> Self {
+        Self { since, wait: RETRY_FIRST }
+    }
+
+    /// How long to wait before receiving again after one more error at
+    /// `now`; `None` once errors have gone on for [`BROKEN_AFTER`].
+    fn next_wait(&mut self, now: Instant) -> Option<Duration> {
+        if now.saturating_duration_since(self.since) >= BROKEN_AFTER {
+            return None;
+        }
+        let wait = self.wait;
+        self.wait = (wait * 2).min(RETRY_MOST);
+        Some(wait)
+    }
 }
 
 /// Puts batches of replies on the network: a WinDivert handle, or a stand-in
@@ -470,6 +511,7 @@ pub fn open() -> Result<(DivertDevice, DivertSteerer), CaptureError> {
         captured: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
         queue_refused: AtomicBool::new(false),
+        broken: AtomicBool::new(false),
     });
     let steerer = DivertSteerer { shared: shared.clone() };
     let (replies, queue) = std::sync::mpsc::sync_channel(REPLY_QUEUE);
@@ -590,6 +632,16 @@ impl DivertSteerer {
     pub fn dropped_packets(&self) -> u64 {
         self.shared.dropped.load(Ordering::Relaxed)
     }
+
+    /// Whether a network's capture stopped taking its devices' packets for
+    /// good, after receive errors that went on for half a minute. Its
+    /// devices are cut off (their packets are still taken from Windows,
+    /// never sent out directly) until the capture is opened again: drop this
+    /// steerer, its device and every network's capture, and open them anew,
+    /// as for an engine that stopped.
+    pub fn is_broken(&self) -> bool {
+        self.shared.broken.load(Ordering::Relaxed)
+    }
 }
 
 /// Above the drop rules and the capture, so Windows' copies go before
@@ -683,12 +735,18 @@ fn describe(packet: &[u8]) -> String {
 /// With `learn`, it also records the adapter the packets came in on. If the
 /// engine is gone the thread stops but the handle stays open, so the network's
 /// packets are still taken from Windows and dropped rather than sent out
-/// directly.
+/// directly. A receive error is tried again, a little later each time; one
+/// that lasts half a minute stops the thread the same way, and marks the
+/// capture broken for the service to open it again.
 fn receive(handle: &ffi::Handle, shared: &Shared, learn: Option<&AtomicU32>) {
     let mut inbox = Inbox::new();
+    let mut failing: Option<Failing> = None;
     loop {
         match inbox.recv(handle) {
             Ok(batch) => {
+                if failing.take().is_some() {
+                    info!("packet capture takes the devices' packets again");
+                }
                 for (packet, addr) in batch {
                     shared.captured.fetch_add(1, Ordering::Relaxed);
                     let if_index = addr.if_index();
@@ -705,15 +763,27 @@ fn receive(handle: &ffi::Handle, shared: &Shared, learn: Option<&AtomicU32>) {
                     }
                 }
             }
-            // Shutdown (the network stopped being captured) also lands here,
-            // as ERROR_NO_DATA; anything else means the capture broke.
-            Err(e) => {
-                if e.raw_os_error() == Some(232) {
-                    debug!("capture thread ends: {e}");
-                } else {
-                    warn!("packet capture stopped taking the devices' packets: {e}");
-                }
+            // Shutdown: the network stopped being captured.
+            Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA) => {
+                debug!("capture thread ends: {e}");
                 return;
+            }
+            // Anything else may pass. Said once per run of errors.
+            Err(e) => {
+                let now = Instant::now();
+                let failing = failing.get_or_insert_with(|| {
+                    warn!("packet capture could not take the devices' packets; trying again: {e}");
+                    Failing::new(now)
+                });
+                let Some(wait) = failing.next_wait(now) else {
+                    shared.broken.store(true, Ordering::Relaxed);
+                    warn!(
+                        "packet capture stopped taking the devices' packets after {} s of errors, the last: {e}",
+                        BROKEN_AFTER.as_secs()
+                    );
+                    return;
+                };
+                std::thread::sleep(wait);
             }
         }
     }
@@ -1317,6 +1387,18 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 3, "not counted as a full queue");
     }
 
+    #[test]
+    fn receive_errors_are_tried_again_ever_later_until_they_last_half_a_minute() {
+        let start = Instant::now();
+        let mut failing = Failing::new(start);
+        let waits: Vec<u128> = (0..9).map(|_| failing.next_wait(start).unwrap().as_millis()).collect();
+        assert_eq!(waits, [10, 20, 40, 80, 160, 320, 640, 1000, 1000]);
+        assert_eq!(failing.next_wait(start + Duration::from_secs(29)), Some(RETRY_MOST));
+        assert_eq!(failing.next_wait(start + BROKEN_AFTER), None, "the capture is broken");
+        // A run that ended starts over: the next error waits the least again.
+        assert_eq!(Failing::new(start + BROKEN_AFTER).next_wait(start + BROKEN_AFTER), Some(RETRY_FIRST));
+    }
+
     /// A folder in the temporary folder holding stand-ins for WinDivert's
     /// files, and a junction to it, both removed when dropped.
     struct LinkedFolder {
@@ -1333,12 +1415,13 @@ mod tests {
             for file in ["WinDivert.dll", "WinDivert64.sys"] {
                 std::fs::write(folder.join(file), b"not a program").ok()?;
             }
-            let made = std::process::Command::new(crate::tools::system_tool(r"System32\cmd.exe"))
-                .args(["/d", "/c", "mklink", "/J"])
-                .arg(&junction)
-                .arg(&folder)
-                .output()
-                .is_ok_and(|out| out.status.success());
+            let made = crate::tools::output(
+                std::process::Command::new(crate::tools::system_tool(r"System32\cmd.exe"))
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(&junction)
+                    .arg(&folder),
+            )
+            .is_ok_and(|out| out.status.success());
             let linked = Self { folder, junction };
             made.then_some(linked)
         }

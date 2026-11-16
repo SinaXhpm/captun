@@ -170,18 +170,7 @@ impl DhcpMessage {
                 OPT_REQUESTED_IP => self.requested_ip = ipv4_from(value),
                 OPT_SERVER_ID => self.server_id = ipv4_from(value),
                 OPT_HOSTNAME => {
-                    // Keep only printable ASCII, so a hostile hostname can't carry
-                    // control characters into logs or the UI, and no more than a
-                    // DNS label holds, so it can't fill them either.
-                    let name: String = value
-                        .iter()
-                        .copied()
-                        .take_while(|b| *b != 0)
-                        .map(char::from)
-                        .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                        .take(MAX_HOSTNAME)
-                        .collect();
-                    if !name.is_empty() {
+                    if let Some(name) = clean_hostname(value) {
                         self.hostname = Some(name);
                     }
                 }
@@ -199,6 +188,22 @@ fn ipv4_at(buf: &[u8], offset: usize) -> Option<Ipv4Addr> {
 
 fn ipv4_from(value: &[u8]) -> Option<Ipv4Addr> {
     (value.len() == 4).then(|| Ipv4Addr::new(value[0], value[1], value[2], value[3]))
+}
+
+/// A device's hostname as kept: printable ASCII only, so a hostile one can't
+/// carry control characters into logs or the UI, and no more than a DNS
+/// label holds, so it can't fill them either. Also for names read back from
+/// saved leases, which anyone with the file could have written.
+pub(crate) fn clean_hostname(raw: &[u8]) -> Option<String> {
+    let name: String = raw
+        .iter()
+        .copied()
+        .take_while(|b| *b != 0)
+        .map(char::from)
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(MAX_HOSTNAME)
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// What a reply advertises to the client.

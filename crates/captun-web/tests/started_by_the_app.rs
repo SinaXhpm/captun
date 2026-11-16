@@ -112,6 +112,48 @@ fn without_being_asked_it_does_not_mind_its_input_closing() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Before signing in, a body over a few KiB is refused before it is read:
+/// one said to be 8 MiB is answered without a byte of it sent.
+#[test]
+fn a_huge_sign_in_is_refused_before_it_is_read() {
+    let dir = folder("huge-sign-in");
+    let port = free_port();
+    let mut child = start(&dir, port, &[]);
+    wait_for("the web version to answer", || get(port, "/api/session"));
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        stream,
+        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nx-captun-request: 1\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        8 << 20
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+    child.kill().unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One visitor that opens connections and sends nothing holds a few places
+/// at most, and they come free when it lets go.
+#[test]
+fn one_address_holds_a_few_connections_at_most() {
+    let dir = folder("per-address");
+    let port = free_port();
+    let mut child = start(&dir, port, &[]);
+    wait_for("the web version to answer", || get(port, "/api/session"));
+    let held: Vec<TcpStream> = (0..16).map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap()).collect();
+    wait_for("one more to be turned away", || get(port, "/api/session").is_none().then_some(()));
+    drop(held);
+    let answer = wait_for("a place to come free", || get(port, "/api/session"));
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    child.kill().unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_port_another_program_has_is_said_in_plain_words() {
     let dir = folder("taken");

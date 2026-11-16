@@ -115,18 +115,28 @@ fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     if args.service {
         return captun_platform::boot_service::run_as_service(move |service| {
-            let served = runtime().map_err(anyhow::Error::from).and_then(|runtime| runtime.block_on(serve(args, Some(service))));
+            let served = runtime().map_err(anyhow::Error::from).and_then(|runtime| run_to_end(runtime, serve(args, Some(service))));
             // The log, if it was opened, has the reason; Windows gets the fact.
             u32::from(served.is_err())
         })
         .context("Windows did not start this program as a service (--service is for Windows to pass, not to type)");
     }
-    runtime()?.block_on(serve(args, None))
+    run_to_end(runtime()?, serve(args, None))
 }
 
 /// The async runtime everything of the service runs on.
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()
+}
+
+/// Runs `work` to its end, then lets the runtime go without waiting long
+/// for work still on its blocking threads: a system tool that never returns
+/// must not keep the service from ending (a Windows service would stay
+/// "Stopping", holding the pipe a new start needs).
+fn run_to_end<T>(runtime: tokio::runtime::Runtime, work: impl std::future::Future<Output = T>) -> T {
+    let result = runtime.block_on(work);
+    runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+    result
 }
 
 /// What tells this program how it stands as a service of the system, where
@@ -199,15 +209,17 @@ async fn serve(args: Args, mut service: Option<SystemService>) -> anyhow::Result
             return Err(e).with_context(|| format!("cannot listen on {} (is another Captun service running?)", endpoint.as_str()));
         }
     };
-    let (config_file, config) = if args.settings_from_gui {
-        (None, take_legacy_config(&paths::default_config()))
+    let (config_file, config, settings_notice) = if args.settings_from_gui {
+        (None, take_legacy_config(&paths::default_config()), None)
     } else {
         let path = args.config.unwrap_or_else(paths::default_config);
-        let config = Config::load_or_default(&path).with_context(|| format!("cannot load config from {}", path.display()))?;
-        (Some(path), config)
+        let (config, notice) = load_own_settings(&path)?;
+        (Some(path), config, notice)
     };
+    size_the_engine().await;
     let user = paths::invoking_uid(args.owner_uid);
     let hub = Hub::new(config_file.clone(), config, captun_platform::default_backend(), events, user);
+    hub.set_settings_notice(settings_notice);
 
     let token = Token::generate();
     let token_path = args.token_file.unwrap_or_else(paths::default_token);
@@ -273,9 +285,17 @@ async fn serve(args: Args, mut service: Option<SystemService>) -> anyhow::Result
     usage.abort();
     egress_health.abort();
     capture.abort();
-    hub.shutdown().await;
+    // Cable devices keep their addresses across the restart.
+    hub.save_cable_leases().await;
+    // Undoing what the service changed (sharing, rules, firewall), within
+    // a limit: one stuck tool must not keep the service from stopping.
+    if tokio::time::timeout(std::time::Duration::from_secs(60), hub.shutdown()).await.is_err() {
+        error!("undoing what the service changed took over a minute; it stops anyway");
+    }
     // What was counted since the last save.
-    hub.save_usage().await;
+    if tokio::time::timeout(std::time::Duration::from_secs(10), hub.save_usage()).await.is_err() {
+        warn!("saving the data use took too long; the last minute of it may be lost");
+    }
     Ok(())
 }
 
@@ -434,6 +454,84 @@ async fn usb_driver_job(install: bool) -> i32 {
 fn log_file(bound: bool) -> PathBuf {
     let log = paths::log_file();
     if bound { log } else { log.with_extension("not-started.log") }
+}
+
+/// Lets the service hold as many open files as the system allows (every
+/// connection it carries is one or two), then sizes the routing engine to
+/// them and to the memory it may use, and says so in the log.
+async fn size_the_engine() {
+    /// What a Windows engine may count on: under the 16,384 ports Windows
+    /// gives out for outgoing connections by default, per pool.
+    #[cfg(windows)]
+    const OPEN_FILES_WITHOUT_A_LIMIT: u64 = 32_768;
+    /// What a Unix system gives a process without being asked.
+    #[cfg(not(windows))]
+    const OPEN_FILES_WITHOUT_A_LIMIT: u64 = 1_024;
+    let open_files = match captun_platform::raise_open_file_limit() {
+        Some((soft, hard)) => {
+            if soft < 16_384 {
+                warn!(soft, hard, "this service may hold only {soft} open files, so it carries fewer connections; raise its limit (LimitNOFILE in its systemd unit)");
+            }
+            soft
+        }
+        None => OPEN_FILES_WITHOUT_A_LIMIT,
+    };
+    // A child process on macOS: off the async threads.
+    let memory = tokio::task::spawn_blocking(captun_platform::usable_memory_bytes).await.ok().flatten();
+    // Without a reading, what today's fixed amounts were sized for.
+    let limits = captun_engine::EngineLimits::scaled(memory.unwrap_or(2 << 30), open_files);
+    info!(
+        memory_mib = memory.map(|m| m >> 20),
+        open_files,
+        connections = limits.tcp,
+        udp_flows = limits.udp,
+        per_device = limits.tcp_per_device,
+        "the routing engine is sized for this computer"
+    );
+    hub::set_engine_limits(limits);
+}
+
+/// The service's own settings file, and what to tell the admin about it.
+///
+/// Settings a newer version wrote, which this one does not know, are left
+/// out (going back a version must not stop the service). A file this
+/// version cannot use at all (damaged, or failing a check a newer version
+/// added) is set aside beside itself and the service starts without
+/// settings, as on its first start: it stays reachable from the app and the
+/// web page, where they can be set again, rather than failing every start.
+/// Only a file that cannot be read stops it, with the reason in the log.
+fn load_own_settings(path: &Path) -> anyhow::Result<(Config, Option<String>)> {
+    match Config::load_lenient(path) {
+        Ok(loaded) if loaded.ignored.is_empty() => Ok((loaded.config, None)),
+        Ok(loaded) => {
+            let names = loaded.ignored.join(", ");
+            warn!("the settings file {} has settings this version does not know; they are left out: {names}", path.display());
+            let notice = format!("Settings this version of Captun does not know were left out: {names}. Saving settings drops them for good.");
+            Ok((loaded.config, Some(notice)))
+        }
+        Err(captun_core::config::ConfigError::Io(e)) => {
+            error!("cannot read the settings file {}: {e}", path.display());
+            Err(e).with_context(|| format!("cannot read the settings file {}", path.display()))
+        }
+        Err(why) => {
+            let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let aside = path.with_extension(format!("toml.bad-{seconds}"));
+            if let Err(e) = std::fs::rename(path, &aside) {
+                error!("the settings file {} cannot be used ({why}), nor set aside: {e}", path.display());
+                return Err(e).with_context(|| format!("cannot use or set aside the settings file {}", path.display()));
+            }
+            error!(
+                "the settings file {} cannot be used ({why}); it was set aside as {} and the service starts without settings",
+                path.display(),
+                aside.display()
+            );
+            let notice = format!(
+                "The saved settings could not be used ({why}). They were set aside as {}, and Captun started without settings: set them again here.",
+                aside.display()
+            );
+            Ok((Config::default(), Some(notice)))
+        }
+    }
 }
 
 /// The plain-text config file older versions kept. It holds secrets, so once

@@ -201,12 +201,17 @@ pub(crate) async fn serve_tcp<C: ClientSide>(
     } else {
         (Vec::new(), None)
     };
-    let domain = detected.as_ref().and_then(Detected::host);
+    // Of what the opening said, only the name is kept for the flow's life:
+    // the rest (a long path, a list of ALPN names) goes once the flow is
+    // decided and recorded, so an open connection holds nothing large.
+    let domain = detected.as_ref().and_then(Detected::host).map(str::to_owned);
 
-    let request = FlowRequest { client_ip, protocol: Protocol::Tcp, destination: &destination, domain };
+    let request = FlowRequest { client_ip, protocol: Protocol::Tcp, destination: &destination, domain: domain.as_deref() };
     let (action, device) = dispatcher.dispatch_device(&request);
     let opening = Opening { bytes: &prefix, detected: detected.as_ref() };
     let recording = Recording(if recorded { dispatcher.record(&request, opening, &action, device) } else { None });
+    drop(detected);
+    let domain = domain.as_deref();
     let result = async {
         // Whatever the decision, a reset of the device ends the flow from now
         // on. One while the flow was being decided may have come after the

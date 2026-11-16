@@ -58,7 +58,6 @@ pub(crate) use backend::HostapdHotspot;
 #[cfg(target_os = "linux")]
 mod backend {
     use std::{
-        io::Read as _,
         path::PathBuf,
         process::Stdio,
         sync::atomic::{AtomicBool, Ordering},
@@ -108,7 +107,7 @@ mod backend {
             drop(self.network);
             let _ = std::fs::remove_file(&self.conf);
             if self.unmanaged {
-                let _ = Command::new("nmcli").args(["device", "set", &self.device, "managed", "yes"]).output().await;
+                let _ = nmcli(&["device", "set", &self.device, "managed", "yes"]).await;
             }
         }
     }
@@ -126,36 +125,18 @@ mod backend {
         }
     }
 
+    /// `nmcli <args>`, within the deadline every tool gets.
+    async fn nmcli(args: &[&str]) -> std::io::Result<std::process::Output> {
+        crate::tools::output_within_async(Command::new("nmcli").args(args), crate::tools::TOOL_LIMIT).await
+    }
+
     /// `iw dev <device> station dump`: the stations associated right now.
     /// Blocking, for the DHCP server's check (run off the async threads) and
     /// the device list; `None` when `iw` is missing, fails or hangs.
     fn read_stations(device: &str) -> Option<Vec<MacAddr>> {
-        let mut child = std::process::Command::new("iw")
-            .args(["dev", device, "station", "dump"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+        let out = crate::tools::output_within(std::process::Command::new("iw").args(["dev", device, "station", "dump"]), IW_TIMEOUT)
             .ok()?;
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        };
-        // Read on a helper thread so a hung `iw` can be killed; reading here
-        // and waiting would block on a full pipe with many stations.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = tx.send(stdout.read_to_string(&mut text).map(|_| text));
-        });
-        let text = rx.recv_timeout(IW_TIMEOUT);
-        if text.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait().ok()?;
-        let text = text.ok()?.ok()?;
-        status.success().then(|| parse::iw_stations(&text))
+        out.status.success().then(|| parse::iw_stations(&String::from_utf8_lossy(&out.stdout)))
     }
 
     fn station_reader(device: String) -> StationReader {
@@ -210,12 +191,8 @@ mod backend {
             write_private(&conf, &conf_text)?;
 
             // NetworkManager would fight hostapd for the device.
-            let unmanaged = on_path("nmcli")
-                && Command::new("nmcli")
-                    .args(["device", "set", &device, "managed", "no"])
-                    .output()
-                    .await
-                    .is_ok_and(|o| o.status.success());
+            let unmanaged =
+                on_path("nmcli") && nmcli(&["device", "set", &device, "managed", "no"]).await.is_ok_and(|o| o.status.success());
 
             let mut child = Command::new("hostapd")
                 .arg(&conf)
@@ -244,7 +221,7 @@ mod backend {
                 let _ = child.kill().await;
                 let _ = std::fs::remove_file(&conf);
                 if unmanaged {
-                    let _ = Command::new("nmcli").args(["device", "set", &device, "managed", "yes"]).output().await;
+                    let _ = nmcli(&["device", "set", &device, "managed", "yes"]).await;
                 }
                 let tail = seen.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join(" / ");
                 return Err(HotspotError::Failed(format!(

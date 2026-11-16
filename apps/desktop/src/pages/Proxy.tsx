@@ -267,6 +267,11 @@ function ProxyState({
   const kinds = saved.socks5 && saved.http ? "SOCKS5 or HTTP" : saved.socks5 ? "SOCKS5" : "HTTP";
   return (
     <div className="web-access">
+      {status.full && (
+        <p className="reach-state reach-state-warn" role="alert">
+          <CircleAlert size={13} aria-hidden="true" /> Busy: it turned new connections away in the last minute, as it had as many as it takes at once. The service's log says more.
+        </p>
+      )}
       <p className="reach-state reach-state-ok">
         <CircleCheck size={13} aria-hidden="true" /> Running. {saved.other_devices ? "On the device, enter this as its proxy:" : "In the program, enter this as its proxy:"}
       </p>

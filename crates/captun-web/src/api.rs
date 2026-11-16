@@ -4,12 +4,14 @@
 //! the browser's to open and save, and the service is started and stopped by
 //! the system, not by a program without its rights.
 
-use std::fmt;
+use std::{fmt, marker::PhantomData};
 
 use captun_core::{Config, EgressId, MacAddr, ShareLink, TargetAddr, config::{ClientProfile, Protocol}};
 use captun_ipc::{ErrorCode, Request, ReverseTetherMethod, Response};
-use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Map, Value};
+use serde::{
+    Deserialize, Deserializer as _, Serialize,
+    de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor},
+};
 
 use crate::service::Service;
 
@@ -73,18 +75,59 @@ impl fmt::Display for ApiError {
     }
 }
 
-/// The argument `name` (as the pages name it), or `null` when not given.
-fn arg<T: DeserializeOwned>(args: &Map<String, Value>, name: &str) -> Result<T, ApiError> {
-    let value = args.get(name).cloned().unwrap_or(Value::Null);
-    serde_json::from_value(value).map_err(|e| ApiError::new(Code::BadRequest, format!("invalid args `{name}`: {e}")))
+/// The argument `name` (as the pages name it) of `command`, read from the
+/// request's JSON body straight into its type, or `null` when not given.
+/// The rest of the body is skipped, not kept.
+fn arg<T: DeserializeOwned>(command: &str, body: &[u8], name: &str) -> Result<T, ApiError> {
+    // In the desktop app's words, which the pages know.
+    let invalid = |e: serde_json::Error| ApiError::new(Code::BadRequest, format!("invalid args `{name}` for command `{command}`: {e}"));
+    let found = if body.trim_ascii().is_empty() {
+        None
+    } else {
+        let mut reader = serde_json::Deserializer::from_slice(body);
+        let found = reader.deserialize_map(Pick { name, kind: PhantomData::<T> }).map_err(invalid)?;
+        reader.end().map_err(invalid)?;
+        found
+    };
+    match found {
+        Some(value) => Ok(value),
+        None => serde_json::from_slice(b"null").map_err(invalid),
+    }
 }
 
-fn json(value: impl Serialize) -> Result<Value, ApiError> {
-    serde_json::to_value(value).map_err(|e| ApiError::new(Code::Internal, e.to_string()))
+/// Reads the entry `name` of a JSON object as a `T`, skipping the others.
+struct Pick<'a, T> {
+    name: &'a str,
+    kind: PhantomData<T>,
 }
 
-/// Answers `command` with `args`.
-pub(crate) async fn call(service: &Service, command: &str, args: &Map<String, Value>) -> Result<Value, ApiError> {
+impl<'de, T: Deserialize<'de>> Visitor<'de> for Pick<'_, T> {
+    type Value = Option<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the command's arguments, by name")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<T>, A::Error> {
+        let mut found = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if found.is_none() && key == self.name {
+                found = Some(map.next_value::<T>()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// `value` as JSON text, written straight from it.
+fn json(value: impl Serialize) -> Result<String, ApiError> {
+    serde_json::to_string(&value).map_err(|e| ApiError::new(Code::Internal, e.to_string()))
+}
+
+/// Answers `command`, its arguments in `body` (a JSON object), as JSON text.
+pub(crate) async fn call(service: &Service, command: &str, body: &[u8]) -> Result<String, ApiError> {
     // Each service request and the response it calls for.
     macro_rules! ask {
         ($request:expr, $pattern:pat => $value:expr) => {
@@ -103,63 +146,63 @@ pub(crate) async fn call(service: &Service, command: &str, args: &Map<String, Va
         "stop_access_network" => ask!(Request::StopAccessNetwork, Response::Ok => ()),
         "list_clients" => ask!(Request::ListClients, Response::Clients(clients) => clients),
         "set_client_profile" => {
-            let profile: ClientProfile = arg(args, "profile")?;
+            let profile: ClientProfile = arg(command, body, "profile")?;
             ask!(Request::SetClientProfile(profile), Response::Ok => ())
         }
         "forget_client" => {
-            let mac: MacAddr = arg(args, "mac")?;
+            let mac: MacAddr = arg(command, body, "mac")?;
             ask!(Request::ForgetClient { mac }, Response::Ok => ())
         }
         "get_config" => ask!(Request::GetConfig, Response::Config(config) => config),
         "set_config" => {
-            let config: Config = arg(args, "config")?;
+            let config: Config = arg(command, body, "config")?;
             ask!(Request::SetConfig(Box::new(config)), Response::Ok => ())
         }
         "list_interfaces" => ask!(Request::ListInterfaces, Response::Interfaces(interfaces) => interfaces),
         "test_egress" => {
-            let id: EgressId = arg(args, "id")?;
-            let target: Option<TargetAddr> = arg(args, "target")?;
+            let id: EgressId = arg(command, body, "id")?;
+            let target: Option<TargetAddr> = arg(command, body, "target")?;
             ask!(Request::TestEgress { id, target }, Response::EgressTest(result) => result)
         }
         "get_lists" => ask!(Request::GetLists, Response::Lists(progress) => progress),
         "update_lists" => {
-            let through: Option<EgressId> = arg(args, "through")?;
+            let through: Option<EgressId> = arg(command, body, "through")?;
             ask!(Request::UpdateLists { through }, Response::Lists(progress) => progress)
         }
         "get_rule_hits" => ask!(Request::GetRuleHits, Response::RuleHits(hits) => hits),
         "test_rules" => {
-            let target: String = arg(args, "target")?;
-            let device: Option<MacAddr> = arg(args, "device")?;
-            let port: Option<u16> = arg(args, "port")?;
-            let protocol: Option<Protocol> = arg(args, "protocol")?;
+            let target: String = arg(command, body, "target")?;
+            let device: Option<MacAddr> = arg(command, body, "device")?;
+            let port: Option<u16> = arg(command, body, "port")?;
+            let protocol: Option<Protocol> = arg(command, body, "protocol")?;
             ask!(Request::TestRules { target, device, port, protocol }, Response::RuleTest(result) => result)
         }
         "list_adb_devices" => ask!(Request::ListAdbDevices, Response::AdbDevices(devices) => devices),
         "set_reverse_tether" => {
-            let serial: String = arg(args, "serial")?;
-            let enable: bool = arg(args, "enable")?;
-            let method: ReverseTetherMethod = arg(args, "method")?;
+            let serial: String = arg(command, body, "serial")?;
+            let enable: bool = arg(command, body, "enable")?;
+            let method: ReverseTetherMethod = arg(command, body, "method")?;
             ask!(Request::SetReverseTether { serial, enable, method }, Response::Tether(outcome) => outcome)
         }
         "get_usage" => {
-            let bounds: Vec<u64> = arg(args, "bounds")?;
-            let device: Option<MacAddr> = arg(args, "device")?;
-            let by_device: Option<bool> = arg(args, "byDevice")?;
+            let bounds: Vec<u64> = arg(command, body, "bounds")?;
+            let device: Option<MacAddr> = arg(command, body, "device")?;
+            let by_device: Option<bool> = arg(command, body, "byDevice")?;
             ask!(Request::GetUsage { bounds, device, by_device: by_device.unwrap_or(false) }, Response::Usage(report) => report)
         }
         "reset_quota" => {
-            let mac: MacAddr = arg(args, "mac")?;
+            let mac: MacAddr = arg(command, body, "mac")?;
             ask!(Request::ResetQuota { mac }, Response::Ok => ())
         }
         "add_quota" => {
-            let mac: MacAddr = arg(args, "mac")?;
-            let mb: u64 = arg(args, "mb")?;
+            let mac: MacAddr = arg(command, body, "mac")?;
+            let mb: u64 = arg(command, body, "mb")?;
             ask!(Request::AddQuota { mac, mb }, Response::Ok => ())
         }
         "get_capture" => ask!(Request::GetCapture, Response::Capture(batch) => batch),
         "clear_capture" => ask!(Request::ClearCapture, Response::Ok => ()),
         "capture_pcap" => {
-            let ids: Option<Vec<u64>> = arg(args, "ids")?;
+            let ids: Option<Vec<u64>> = arg(command, body, "ids")?;
             ask!(Request::CapturePcap { ids: ids.unwrap_or_default() }, Response::Pcap(file) => file)
         }
         // Answered here: they need no rights and the service may be away.
@@ -170,7 +213,7 @@ pub(crate) async fn call(service: &Service, command: &str, args: &Map<String, Va
             json(support)
         }
         "describe_link" => {
-            let link: String = arg(args, "link")?;
+            let link: String = arg(command, body, "link")?;
             let summary = ShareLink::parse(&link).map(|l| l.summary()).map_err(|e| ApiError::new(Code::InvalidConfig, e.to_string()))?;
             json(summary)
         }
@@ -197,18 +240,35 @@ mod tests {
 
     #[test]
     fn arguments_are_read_by_the_names_the_pages_use() {
-        let args: Map<String, Value> =
-            serde_json::from_str(r#"{"bounds":[1,2],"device":null,"byDevice":true,"mac":"02:00:00:00:00:01"}"#).unwrap();
-        let bounds: Vec<u64> = arg(&args, "bounds").unwrap();
-        let by_device: Option<bool> = arg(&args, "byDevice").unwrap();
-        let device: Option<MacAddr> = arg(&args, "device").unwrap();
-        let missing: Option<u16> = arg(&args, "port").unwrap();
+        let args = br#"{"bounds":[1,2],"device":null,"byDevice":true,"mac":"02:00:00:00:00:01"}"#;
+        let bounds: Vec<u64> = arg("get_usage", args, "bounds").unwrap();
+        let by_device: Option<bool> = arg("get_usage", args, "byDevice").unwrap();
+        let device: Option<MacAddr> = arg("get_usage", args, "device").unwrap();
+        let missing: Option<u16> = arg("test_rules", args, "port").unwrap();
         assert_eq!((bounds, by_device, device, missing), (vec![1, 2], Some(true), None, None));
-        let mac: MacAddr = arg(&args, "mac").unwrap();
+        let mac: MacAddr = arg("reset_quota", args, "mac").unwrap();
         assert_eq!(mac.to_string(), "02:00:00:00:00:01");
-        let wrong = arg::<u64>(&args, "mac").unwrap_err();
+        let wrong = arg::<u64>("add_quota", args, "mac").unwrap_err();
         assert_eq!(wrong.code, Code::BadRequest);
-        assert!(wrong.message.starts_with("invalid args `mac`"), "{}", wrong.message);
+        // As the desktop app says it, so the pages explain it alike.
+        assert!(wrong.message.starts_with("invalid args `mac` for command `add_quota`: "), "{}", wrong.message);
+        let not_given = arg::<bool>("set_reverse_tether", args, "enable").unwrap_err();
+        assert!(not_given.message.starts_with("invalid args `enable`"), "{}", not_given.message);
+    }
+
+    #[test]
+    fn only_the_arguments_asked_for_are_read() {
+        // Whatever else a body holds is skipped, deep or not.
+        let deep = format!(r#"{{"junk":{}0{},"mac":"02:00:00:00:00:02","more":[1,2,3]}}"#, "[".repeat(100), "]".repeat(100));
+        let mac: MacAddr = arg("forget_client", deep.as_bytes(), "mac").unwrap();
+        assert_eq!(mac.to_string(), "02:00:00:00:00:02");
+        // No body, or an empty one, gives nothing at all.
+        for empty in [&b""[..], b"  ", b"{}"] {
+            assert_eq!(arg::<Option<Vec<u64>>>("capture_pcap", empty, "ids").unwrap(), None);
+        }
+        for bad in [&b"[1,2]"[..], b"{\"mac\":", b"{\"mac\":\"02:00:00:00:00:02\"} trailing", b"nope"] {
+            assert_eq!(arg::<MacAddr>("forget_client", bad, "mac").unwrap_err().code, Code::BadRequest, "{}", String::from_utf8_lossy(bad));
+        }
     }
 
     #[test]

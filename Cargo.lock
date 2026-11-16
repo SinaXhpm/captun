@@ -524,6 +524,8 @@ dependencies = [
 name = "captun-dhcp"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -560,6 +562,7 @@ dependencies = [
  "captun-sniff",
  "rand 0.9.5",
  "smoltcp",
+ "socket2 0.5.10",
  "tokio",
  "tracing",
 ]
@@ -611,6 +614,7 @@ dependencies = [
  "captun-dhcp",
  "captun-outbound",
  "ipnet",
+ "libc",
  "libloading 0.9.0",
  "netdev",
  "rand 0.9.5",

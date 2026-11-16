@@ -106,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
         assets: args.assets.unwrap_or_else(default_assets),
         hostnames: hostnames.clone(),
         local_only: args.local_only,
+        limits: http::Limits::default(),
     });
     let mut tls = None;
     for addr in &args.listen {

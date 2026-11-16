@@ -43,6 +43,48 @@ fn unknown_keys_are_rejected() {
 }
 
 #[test]
+fn a_file_from_a_newer_version_loads_without_what_this_one_does_not_know() {
+    let text = "\
+[hotspot]
+ssid = \"Cafe\"
+coming_soon = 1
+
+[future_section]
+anything = true
+
+[[client]]
+mac = \"02:00:00:00:00:01\"
+alias = \"Phone\"
+newer = \"x\"
+";
+    let loaded = Config::from_toml_lenient(text).unwrap();
+    assert_eq!(loaded.config.hotspot.ssid, "Cafe");
+    assert_eq!(loaded.config.clients.len(), 1);
+    assert_eq!(loaded.config.clients[0].alias.as_deref(), Some("Phone"));
+    let mut ignored = loaded.ignored.clone();
+    ignored.sort();
+    assert_eq!(ignored, ["client.newer", "future_section", "hotspot.coming_soon"]);
+    // A known name with a wrong value is still refused, and so are bad settings.
+    assert!(Config::from_toml_lenient("[hotspot]\nssid = 5\n").is_err());
+    assert!(Config::from_toml_lenient("[hotspot]\nmax_clients = 0\n").is_err());
+    // Nothing unknown: nothing named.
+    assert!(Config::from_toml_lenient("[hotspot]\nssid = \"x\"\n").unwrap().ignored.is_empty());
+}
+
+#[test]
+fn allowances_looked_up_by_profile_match_those_looked_up_by_address() {
+    let mut config = Config::default();
+    let mac: MacAddr = "02:00:00:00:00:01".parse().unwrap();
+    assert!(!config.has_quotas());
+    config.client_mut(mac).quota = Some(Quota { mb: 100, every: QuotaPeriod::Day, then_kbps: None });
+    assert!(config.has_quotas());
+    let profiles = config.profiles();
+    assert_eq!(config.quota_of(profiles.get(&mac).copied()), config.quota_for(&mac));
+    let other: MacAddr = "02:00:00:00:00:02".parse().unwrap();
+    assert_eq!(config.quota_of(profiles.get(&other).copied()), None);
+}
+
+#[test]
 fn access_network_subnet_math() {
     let a = AccessNetworkConfig::default();
     assert_eq!(a.netmask(), "255.255.255.0".parse::<std::net::Ipv4Addr>().unwrap());

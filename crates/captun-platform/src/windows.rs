@@ -2,7 +2,10 @@
 //! Settings → Network → Mobile hotspot. Windows' own ICS does NAT and DHCP;
 //! no driver or registry tinkering is involved.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use ipnet::Ipv4Net;
@@ -106,8 +109,53 @@ fn failed(context: &str, e: windows::core::Error) -> HotspotError {
     HotspotError::Failed(format!("{context}: {}", e.message()))
 }
 
-/// WinRT calls block (the async operations are awaited with `.get()`), so
-/// they run on the blocking pool.
+/// [`failed`] for an operation waited for with [`finish!`].
+fn stuck(context: &str, why: String) -> HotspotError {
+    HotspotError::Failed(format!("{context}: {why}"))
+}
+
+/// How long Windows gets to switch the Mobile hotspot on or off, or take its
+/// settings: a few seconds normally. One that has not answered by then is
+/// stuck, and the service must not wait for it forever (it holds the
+/// hotspot's controls meanwhile).
+pub(crate) const SWITCH_LIMIT: Duration = Duration::from_secs(60);
+/// How long a list (of Wi-Fi adapters, of radios) may take: it comes at once
+/// normally.
+pub(crate) const LIST_LIMIT: Duration = Duration::from_secs(30);
+
+/// Waits for a WinRT operation, given as the `Result` that started it, as
+/// its `.get()` does, but for a time limit at most: past it the operation
+/// is cancelled. Evaluates to `Result<T, String>`, the error in plain words
+/// ("Windows did not answer within 60 s" when it timed out). A macro: the
+/// operation types live in a crate this one does not name.
+macro_rules! finish {
+    ($operation:expr, $limit:expr) => {{
+        let limit: std::time::Duration = $limit;
+        match $operation {
+            Err(e) => Err(e.message().to_string()),
+            Ok(operation) => {
+                let started = std::time::Instant::now();
+                loop {
+                    match operation.Status() {
+                        // 0 is AsyncStatus::Started: still under way.
+                        Ok(status) if status.0 == 0 => {}
+                        Ok(_) => break operation.GetResults().map_err(|e| e.message().to_string()),
+                        Err(e) => break Err(e.message().to_string()),
+                    }
+                    if started.elapsed() >= limit {
+                        let _ = operation.Cancel();
+                        break Err(format!("Windows did not answer within {} s", limit.as_secs()));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        }
+    }};
+}
+pub(crate) use finish;
+
+/// WinRT calls block (the async operations are waited for with
+/// [`finish!`]), so they run on the blocking pool.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, HotspotError> + Send + 'static,
 ) -> Result<T, HotspotError> {
@@ -189,9 +237,8 @@ fn wifi_adapter(wanted: &str) -> Result<NetworkAdapter, HotspotError> {
         .find(|i| i.name.eq_ignore_ascii_case(wanted) || i.system_name.eq_ignore_ascii_case(wanted))
         .map(|i| i.system_name)
         .ok_or_else(not_found)?;
-    let adapters = WiFiAdapter::FindAllAdaptersAsync()
-        .and_then(|op| op.get())
-        .map_err(|e| HotspotError::Failed(format!("cannot list the Wi-Fi adapters ({})", e.message())))?;
+    let adapters = finish!(WiFiAdapter::FindAllAdaptersAsync(), LIST_LIMIT)
+        .map_err(|why| HotspotError::Failed(format!("cannot list the Wi-Fi adapters ({why})")))?;
     for adapter in &adapters {
         let Ok(network) = adapter.NetworkAdapter() else { continue };
         if network.NetworkAdapterId().is_ok_and(|guid| same_guid(&guid, &id)) {
@@ -351,15 +398,11 @@ impl HotspotBackend for MobileHotspot {
 
             // A running hotspot keeps its old settings until restarted.
             if mgr.TetheringOperationalState().ok() == Some(TetheringOperationalState::On) {
-                mgr.StopTetheringAsync()
-                    .and_then(|op| op.get())
-                    .map_err(|e| failed("cannot restart hotspot", e))?;
+                finish!(mgr.StopTetheringAsync(), SWITCH_LIMIT).map_err(|why| stuck("cannot restart hotspot", why))?;
             }
-            mgr.ConfigureAccessPointAsync(&ap)
-                .and_then(|op| op.get())
-                .map_err(|e| failed("Windows rejected the hotspot settings", e))?;
-            let result =
-                mgr.StartTetheringAsync().and_then(|op| op.get()).map_err(|e| failed("cannot start hotspot", e))?;
+            finish!(mgr.ConfigureAccessPointAsync(&ap), SWITCH_LIMIT)
+                .map_err(|why| stuck("Windows rejected the hotspot settings", why))?;
+            let result = finish!(mgr.StartTetheringAsync(), SWITCH_LIMIT).map_err(|why| stuck("cannot start hotspot", why))?;
             let status = result.Status().map_err(|e| failed("cannot read start result", e))?;
             if status != TetheringOperationStatus::Success {
                 let detail = result.AdditionalErrorMessage().map(|m| m.to_string()).unwrap_or_default();
@@ -389,8 +432,7 @@ impl HotspotBackend for MobileHotspot {
             if mgr.TetheringOperationalState().ok() == Some(TetheringOperationalState::Off) {
                 return Ok(());
             }
-            let result =
-                mgr.StopTetheringAsync().and_then(|op| op.get()).map_err(|e| failed("cannot stop hotspot", e))?;
+            let result = finish!(mgr.StopTetheringAsync(), SWITCH_LIMIT).map_err(|why| stuck("cannot stop hotspot", why))?;
             match result.Status() {
                 Ok(TetheringOperationStatus::Success) => Ok(()),
                 Ok(status) => Err(HotspotError::Failed(format!("cannot stop hotspot: {}", status_hint(status)))),
@@ -469,6 +511,22 @@ mod tests {
         // Missing, or not an address a gateway can have: Windows' default.
         for scope in [None, Some(""), Some("bogus"), Some("10.5.7"), Some("0.0.0.0"), Some("255.255.255.255"), Some("224.0.0.1"), Some("127.0.0.1")] {
             assert_eq!(gateway_from(scope), ICS_GATEWAY, "{scope:?}");
+        }
+    }
+
+    /// A WinRT operation waited for gives Windows' answer, and the wait
+    /// never outlasts its limit (listing radios needs no rights).
+    #[test]
+    fn a_winrt_wait_never_outlasts_its_limit() {
+        use windows::Devices::Radios::Radio;
+        if let Err(why) = finish!(Radio::GetRadiosAsync(), LIST_LIMIT) {
+            assert!(!why.contains("did not answer"), "{why}");
+        }
+        let started = std::time::Instant::now();
+        let at_once = finish!(Radio::GetRadiosAsync(), Duration::ZERO);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        if let Err(why) = at_once {
+            assert_eq!(why, "Windows did not answer within 0 s");
         }
     }
 

@@ -31,22 +31,25 @@ fn argv(program: &str, args: &[&str]) -> Argv {
     (program.to_owned(), args.iter().map(|s| s.to_string()).collect())
 }
 
-/// A command and whether the set-up fails without it.
+/// A command and whether the set-up fails without it. With `unless`, it is
+/// not run when that command succeeds: what it would do is there already
+/// (a rule a run that ended abruptly left).
 #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", test)), allow(dead_code))]
 struct Step {
     command: Argv,
     required: bool,
+    unless: Option<Argv>,
 }
 
 /// Only Windows has a step the feature cannot work without (its firewall).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 fn must(command: Argv) -> Step {
-    Step { command, required: true }
+    Step { command, required: true, unless: None }
 }
 
 #[cfg_attr(not(any(windows, target_os = "linux", target_os = "macos", test)), allow(dead_code))]
 fn try_(command: Argv) -> Step {
-    Step { command, required: false }
+    Step { command, required: false, unless: None }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -122,7 +125,7 @@ pub fn supported() -> bool {
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 fn run(program: &str, args: &[String]) -> Result<(), String> {
     // On Windows: no console window, and only Windows' own environment.
-    match crate::tools::command(program).args(args).output() {
+    match crate::tools::output(crate::tools::command(program).args(args)) {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
         Err(e) => Err(e.to_string()),
@@ -131,8 +134,11 @@ fn run(program: &str, args: &[String]) -> Result<(), String> {
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn run_steps(steps: Vec<Step>) -> Result<(), TetherNetError> {
-    for Step { command: (program, args), required } in steps {
+    for Step { command: (program, args), required, unless } in steps {
         let tool = crate::tools::tool_name(&program);
+        if unless.is_some_and(|(check, with)| run(&check, &with).is_ok()) {
+            continue;
+        }
         match run(&program, &args) {
             Ok(()) => {}
             Err(message) if required => {
@@ -249,6 +255,8 @@ fn linux_steps(net: &ReverseNet) -> (Vec<Step>, Vec<Argv>) {
     let dev = net.interface_name.as_str();
     let port = net.proxy_port.to_string();
     let accept = ["INPUT", "-i", dev, "-p", "tcp", "--dport", port.as_str(), "-j", "ACCEPT"];
+    // Waiting for the lock another program may hold on iptables.
+    let iptables = |action: &[&str]| argv("iptables", &[&crate::access::IPTABLES_WAIT[..], action, &accept[..]].concat());
     let mut apply = vec![try_(argv(
         "nmcli",
         &[
@@ -266,9 +274,10 @@ fn linux_steps(net: &ReverseNet) -> (Vec<Step>, Vec<Argv>) {
         ],
     ))];
     apply.extend(linux_drop_default_routes(net));
-    // An INPUT policy that drops would hide the proxy; most desktops accept anyway.
-    apply.push(try_(argv("iptables", &[&["-I"][..], &accept[..]].concat())));
-    let cleanup = vec![argv("iptables", &[&["-D"][..], &accept[..]].concat())];
+    // An INPUT policy that drops would hide the proxy; most desktops accept
+    // anyway. Looked for first: one a crash left is not put in twice.
+    apply.push(Step { command: iptables(&["-I"]), required: false, unless: Some(iptables(&["-C"])) });
+    let cleanup = vec![iptables(&["-D"])];
     (apply, cleanup)
 }
 
@@ -330,8 +339,14 @@ mod tests {
         assert!(apply[0].command.1.windows(2).any(|w| w == ["ipv4.ignore-auto-dns", "yes"]));
         assert!(apply.iter().any(|s| s.command.1 == ["-4", "route", "del", "default", "dev", "usb0"]));
         assert!(apply.iter().all(|s| !s.required));
-        assert_eq!(cleanup[0].1[0], "-D");
-        assert!(cleanup[0].1.contains(&"8080".to_owned()));
+        assert_eq!(cleanup[0].1, ["-w", "5", "-D", "INPUT", "-i", "usb0", "-p", "tcp", "--dport", "8080", "-j", "ACCEPT"]);
+        // The proxy's rule waits for iptables' lock, and is looked for
+        // before it goes in, so one a crash left is not doubled.
+        let rule = apply.iter().find(|s| s.command.0 == "iptables").unwrap();
+        assert_eq!(rule.command.1[..3], ["-w", "5", "-I"]);
+        assert_eq!(rule.unless.as_ref().unwrap().1[..3], ["-w", "5", "-C"]);
+        assert_eq!(rule.command.1[3..], rule.unless.as_ref().unwrap().1[3..]);
+        assert_eq!(rule.command.1[3..], cleanup[0].1[3..]);
     }
 
     #[test]

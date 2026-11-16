@@ -153,7 +153,7 @@ fn run(script: &str, program: Option<&Path>) -> Result<(), String> {
     if let Some(program) = program {
         command.env(PROGRAM_VARIABLE, program);
     }
-    let output = command.output().map_err(|e| format!("cannot run PowerShell: {e}"))?;
+    let output = crate::tools::output(&mut command).map_err(|e| format!("cannot run PowerShell: {e}"))?;
     if output.status.success() {
         return Ok(());
     }

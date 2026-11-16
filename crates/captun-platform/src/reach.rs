@@ -147,7 +147,7 @@ impl Drop for ReachGuard {
     fn drop(&mut self) {
         for (program, args) in &self.cleanup {
             let tool = crate::tools::tool_name(program);
-            match command(program, args).output() {
+            match crate::tools::output(&mut command(program, args)) {
                 Ok(out) if !out.status.success() => tracing::warn!(
                     "lifting a device rule (`{tool} {}`) failed: {}",
                     args.join(" "),
@@ -179,15 +179,17 @@ pub fn apply(config: &ReachConfig) -> Result<ReachGuard, ReachError> {
 }
 
 /// Lifts rules a previous run could not lift itself (it was stopped
-/// abruptly). Blocking.
+/// abruptly). Blocking. Call it before any rule is put in.
 pub fn clear_leftovers() {
     #[cfg(windows)]
     {
         let (program, args) = clear_firewall();
-        if let Err(e) = command(&program, &args).output() {
+        if let Err(e) = crate::tools::output(&mut command(&program, &args)) {
             tracing::warn!("cannot check the firewall for old device rules: {e}");
         }
     }
+    #[cfg(target_os = "linux")]
+    linux::clear_leftovers();
 }
 
 /// One command: a program and its separate arguments (never a shell string).
@@ -212,7 +214,7 @@ fn command(program: &str, args: &[String]) -> std::process::Command {
 fn run_all(commands: &[Argv]) -> Result<(), String> {
     for (program, args) in commands {
         let tool = crate::tools::tool_name(program);
-        let output = command(program, args).output().map_err(|e| format!("cannot run {tool}: {e}"))?;
+        let output = crate::tools::output(&mut command(program, args)).map_err(|e| format!("cannot run {tool}: {e}"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -473,13 +475,15 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
         // shared port is also its way out (a router's container, one port
         // to both the devices and the router): only new connections are held.
         apply.push(rule(&ESTABLISHED));
-        apply.push(rule(&["-p", "udp", "--dport", "67", "-j", "RETURN"]));
-        apply.push(rule(&["-d", &gateway, "-p", "udp", "--dport", "53", "-j", "RETURN"]));
-        apply.push(rule(&["-d", &gateway, "-p", "tcp", "--dport", "53", "-j", "RETURN"]));
+        // What sharing needs is accepted here, not returned to INPUT, where
+        // the system's own firewall (ufw's chains) would drop it.
+        apply.push(rule(&["-p", "udp", "--dport", "67", "-j", "ACCEPT"]));
+        apply.push(rule(&["-d", &gateway, "-p", "udp", "--dport", "53", "-j", "ACCEPT"]));
+        apply.push(rule(&["-d", &gateway, "-p", "tcp", "--dport", "53", "-j", "ACCEPT"]));
         if !reach.this_computer {
             // Captun's web version, when the devices may open it.
             if let Some(port) = config.web_port {
-                apply.push(rule(&["-d", &gateway, "-p", "tcp", "--dport", &port.to_string(), "-j", "RETURN"]));
+                apply.push(rule(&["-d", &gateway, "-p", "tcp", "--dport", &port.to_string(), "-j", "ACCEPT"]));
             }
             apply.push(rule(&["-j", "DROP"]));
         } else {
@@ -555,17 +559,107 @@ fn linux_steps(config: &ReachConfig) -> (Plan, Plan) {
     cleanup6.push(argv("ip6tables", &["-D", "INPUT", "-i", dev, "-j", &input]));
     cleanup6.push(argv("ip6tables", &["-F", &input]));
     cleanup6.push(argv("ip6tables", &["-X", &input]));
-    ((apply, cleanup), (apply6, cleanup6))
+    let waiting = |commands: Vec<Argv>| commands.into_iter().map(waiting_for_the_lock).collect::<Vec<_>>();
+    ((waiting(apply), waiting(cleanup)), (waiting(apply6), waiting(cleanup6)))
+}
+
+/// `command` (iptables or ip6tables) waiting for the lock another program
+/// may hold ([`crate::access::IPTABLES_WAIT`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn waiting_for_the_lock((program, args): Argv) -> Argv {
+    let args = crate::access::IPTABLES_WAIT.iter().map(|word| (*word).to_owned()).chain(args).collect();
+    (program, args)
+}
+
+/// Words of a line of `iptables -S`, as given to iptables: split at spaces,
+/// a quoted value (a comment) one word without its quotes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let (mut quoted, mut escaped, mut any) = (false, false, false);
+    for c in line.chars() {
+        match c {
+            _ if escaped => {
+                word.push(c);
+                escaped = false;
+            }
+            '\\' if quoted => escaped = true,
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any || !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                any = false;
+            }
+            c => word.push(c),
+        }
+    }
+    if any || !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// What lifts every rule of Captun's a run that was killed left behind, from
+/// what `program -S` lists: each jump to one of its `CAPTUN-` chains, then
+/// the chains themselves, emptied and removed. Whatever names the chains
+/// had, so a plan that changed since (another network, other settings)
+/// still finds them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn leftovers(program: &str, listing: &str) -> Vec<Argv> {
+    const OURS: &str = "CAPTUN-";
+    let mut jumps = Vec::new();
+    let mut chains = Vec::new();
+    for line in listing.lines() {
+        let words = words(line);
+        match words.as_slice() {
+            [new, chain] if new == "-N" && chain.starts_with(OURS) => chains.push(chain.clone()),
+            [append, chain, rest @ ..] if append == "-A" && !chain.starts_with(OURS) => {
+                let jumps_to_ours = rest.windows(2).any(|pair| (pair[0] == "-j" || pair[0] == "-g") && pair[1].starts_with(OURS));
+                if jumps_to_ours {
+                    let mut delete = vec!["-D".to_owned(), chain.clone()];
+                    delete.extend(rest.iter().cloned());
+                    jumps.push((program.to_owned(), delete));
+                }
+            }
+            _ => {}
+        }
+    }
+    let empty = chains.iter().map(|chain| argv(program, &["-F", chain]));
+    let remove = chains.iter().map(|chain| argv(program, &["-X", chain]));
+    jumps.into_iter().chain(empty).chain(remove).map(waiting_for_the_lock).collect()
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Argv, ReachConfig, ReachError, ReachGuard, command, linux_steps, run_all};
+    use super::{Argv, ReachConfig, ReachError, ReachGuard, command, leftovers, linux_steps, run_all};
+
+    /// Lifts the device rules of a run that was killed, from iptables' and
+    /// ip6tables' own lists.
+    pub(super) fn clear_leftovers() {
+        for program in ["iptables", "ip6tables"] {
+            let args: Vec<String> = crate::access::IPTABLES_WAIT.iter().map(|word| (*word).to_owned()).chain(["-S".to_owned()]).collect();
+            let listing = match crate::tools::output(&mut command(program, &args)) {
+                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+                // No ip6tables, say: nothing of it to lift.
+                _ => continue,
+            };
+            let lift = leftovers(program, &listing);
+            if !lift.is_empty() {
+                tracing::info!("lifting the device rules a previous run left behind ({program}, {} commands)", lift.len());
+                run_quietly(&lift);
+            }
+        }
+    }
 
     /// Runs commands whose failure only means there was nothing to undo.
     fn run_quietly(commands: &[Argv]) {
         for (program, args) in commands {
-            let _ = command(program, args).output();
+            let _ = crate::tools::output(&mut command(program, args));
         }
     }
 
@@ -598,6 +692,13 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Linux command's words after the wait for iptables' lock, which
+    /// every one of them starts with.
+    fn unwaited(args: &[String]) -> String {
+        assert_eq!(args[..2], ["-w", "5"], "{args:?}");
+        args[2..].join(" ")
+    }
 
     fn config(this_computer: bool, each_other: bool, home_network: bool) -> ReachConfig {
         ReachConfig {
@@ -727,14 +828,14 @@ mod tests {
         assert!(!open[0].1.last().unwrap().contains("-LocalPort"));
 
         let ((apply, _), (apply6, _)) = linux_steps(&with_web(false, true, true));
-        let rules: Vec<String> = apply.iter().map(|(_, a)| a.join(" ")).collect();
-        let web = rules.iter().position(|r| r == "-A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p tcp --dport 7373 -j RETURN");
+        let rules: Vec<String> = apply.iter().map(|(_, a)| unwaited(a)).collect();
+        let web = rules.iter().position(|r| r == "-A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p tcp --dport 7373 -j ACCEPT");
         let drop = rules.iter().position(|r| r == "-A CAPTUN-IN-192-168-137-0 -j DROP");
         assert!(web.is_some() && web < drop, "let through before the rest is dropped: {rules:?}");
-        assert!(!apply6.iter().any(|(_, a)| a.join(" ").contains("7373")), "it listens on IPv4 only");
+        assert!(!apply6.iter().any(|(_, a)| unwaited(a).contains("7373")), "it listens on IPv4 only");
         // Not said twice where this computer is open to them anyway.
         let ((apply, _), _) = linux_steps(&with_web(true, true, false));
-        assert!(!apply.iter().any(|(_, a)| a.join(" ").contains("7373")));
+        assert!(!apply.iter().any(|(_, a)| unwaited(a).contains("7373")));
     }
 
     #[test]
@@ -746,22 +847,22 @@ mod tests {
     #[test]
     fn linux_keeps_devices_off_this_computer_but_serves_dhcp_and_dns() {
         let ((apply, cleanup), (apply6, cleanup6)) = linux_steps(&config(false, true, true));
-        let rules: Vec<String> = apply.iter().map(|(p, a)| format!("{p} {}", a.join(" "))).collect();
+        let rules: Vec<String> = apply.iter().map(|(p, a)| format!("{p} {}", unwaited(a))).collect();
         assert_eq!(
             rules,
             [
                 "iptables -N CAPTUN-IN-192-168-137-0",
                 "iptables -A CAPTUN-IN-192-168-137-0 -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
-                "iptables -A CAPTUN-IN-192-168-137-0 -p udp --dport 67 -j RETURN",
-                "iptables -A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p udp --dport 53 -j RETURN",
-                "iptables -A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p tcp --dport 53 -j RETURN",
+                "iptables -A CAPTUN-IN-192-168-137-0 -p udp --dport 67 -j ACCEPT",
+                "iptables -A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p udp --dport 53 -j ACCEPT",
+                "iptables -A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p tcp --dport 53 -j ACCEPT",
                 "iptables -A CAPTUN-IN-192-168-137-0 -j DROP",
                 "iptables -I INPUT -i wlan0 -j CAPTUN-IN-192-168-137-0",
             ]
         );
-        assert_eq!(cleanup[0].1, ["-D", "INPUT", "-i", "wlan0", "-j", "CAPTUN-IN-192-168-137-0"], "unhooked first");
-        assert_eq!(cleanup.last().unwrap().1, ["-X", "CAPTUN-IN-192-168-137-0"]);
-        let rules6: Vec<String> = apply6.iter().map(|(p, a)| format!("{p} {}", a.join(" "))).collect();
+        assert_eq!(cleanup[0].1[2..], ["-D", "INPUT", "-i", "wlan0", "-j", "CAPTUN-IN-192-168-137-0"], "unhooked first");
+        assert_eq!(cleanup.last().unwrap().1[2..], ["-X", "CAPTUN-IN-192-168-137-0"]);
+        let rules6: Vec<String> = apply6.iter().map(|(p, a)| format!("{p} {}", unwaited(a))).collect();
         assert_eq!(
             rules6,
             [
@@ -790,7 +891,7 @@ mod tests {
         for mask in 0..8u8 {
             let config = config(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
             let (_, (apply6, cleanup6)) = linux_steps(&config);
-            let rules: Vec<String> = apply6.iter().map(|(_, a)| a.join(" ")).collect();
+            let rules: Vec<String> = apply6.iter().map(|(_, a)| unwaited(a)).collect();
             for kind in ["134", "137"] {
                 let drop = format!("-A CAPTUN-IN6-192-168-137-0 -p ipv6-icmp -m icmp6 --icmpv6-type {kind} -j DROP");
                 let at = rules.iter().position(|r| *r == drop).unwrap_or_else(|| panic!("{drop} missing with {:?}", config.reach));
@@ -805,7 +906,7 @@ mod tests {
     #[test]
     fn linux_holds_back_the_home_network_and_device_to_device_forwarding() {
         let ((apply, cleanup), (apply6, _)) = linux_steps(&config(true, false, false));
-        let rules: Vec<String> = apply.iter().map(|(p, a)| format!("{p} {}", a.join(" "))).collect();
+        let rules: Vec<String> = apply.iter().map(|(p, a)| format!("{p} {}", unwaited(a))).collect();
         assert!(rules.contains(&"iptables -A CAPTUN-FWD-192-168-137-0 -o wlan0 -d 192.168.137.0/24 -j DROP".to_string()), "{rules:?}");
         assert!(rules.contains(&"iptables -A CAPTUN-FWD-192-168-137-0 -d 192.168.0.0/16 -j DROP".to_string()), "{rules:?}");
         // The devices' own network is let through before the private ranges.
@@ -817,7 +918,7 @@ mod tests {
         assert!(!rules.contains(&"iptables -A CAPTUN-IN-192-168-137-0 -j DROP".to_string()));
         // IPv6 to this computer stays open, router messages aside.
         assert_eq!(apply6.len(), 4, "{apply6:?}");
-        assert!(!apply6.iter().any(|(_, a)| a.join(" ") == "-A CAPTUN-IN6-192-168-137-0 -j DROP"));
+        assert!(!apply6.iter().any(|(_, a)| unwaited(a) == "-A CAPTUN-IN6-192-168-137-0 -j DROP"));
         assert_eq!(cleanup.len(), 6);
     }
 
@@ -831,7 +932,7 @@ mod tests {
         for mask in 0..8u8 {
             let config = config(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
             let ((apply, _), (apply6, _)) = linux_steps(&config);
-            let rules: Vec<String> = apply.iter().map(|(_, a)| a.join(" ")).collect();
+            let rules: Vec<String> = apply.iter().map(|(_, a)| unwaited(a)).collect();
             for chain in ["CAPTUN-IN-192-168-137-0", "CAPTUN-FWD-192-168-137-0"] {
                 let Some(created) = rules.iter().position(|r| *r == format!("-N {chain}")) else { continue };
                 assert_eq!(
@@ -842,7 +943,7 @@ mod tests {
                 );
             }
             assert!(!rules.iter().any(|r| r.ends_with("-o wlan0 -j DROP")), "not all of the port: {rules:?}");
-            let rules6: Vec<String> = apply6.iter().map(|(_, a)| a.join(" ")).collect();
+            let rules6: Vec<String> = apply6.iter().map(|(_, a)| unwaited(a)).collect();
             let established = rules6.iter().position(|r| r.contains("ESTABLISHED"));
             let drops_all = rules6.iter().any(|r| r == "-A CAPTUN-IN6-192-168-137-0 -j DROP");
             assert_eq!(established.is_some(), drops_all, "IPv6 replies let in exactly when the rest is held: {rules6:?}");
@@ -856,23 +957,23 @@ mod tests {
         let mut one_port = config(false, false, false);
         one_port.also_way_out = true;
         let ((apply, cleanup), (apply6, _)) = linux_steps(&one_port);
-        let rules: Vec<String> = apply.iter().map(|(_, a)| a.join(" ")).collect();
+        let rules: Vec<String> = apply.iter().map(|(_, a)| unwaited(a)).collect();
         assert!(rules.contains(&"-I INPUT -i wlan0 -s 192.168.137.0/24 -j CAPTUN-IN-192-168-137-0".to_string()), "{rules:?}");
         assert!(rules.contains(&"-I FORWARD -i wlan0 -s 192.168.137.0/24 -j CAPTUN-FWD-192-168-137-0".to_string()), "{rules:?}");
-        assert_eq!(cleanup[0].1, ["-D", "INPUT", "-i", "wlan0", "-s", "192.168.137.0/24", "-j", "CAPTUN-IN-192-168-137-0"], "lifted as put in");
-        let rules6: Vec<String> = apply6.iter().map(|(_, a)| a.join(" ")).collect();
+        assert_eq!(cleanup[0].1[2..], ["-D", "INPUT", "-i", "wlan0", "-s", "192.168.137.0/24", "-j", "CAPTUN-IN-192-168-137-0"], "lifted as put in");
+        let rules6: Vec<String> = apply6.iter().map(|(_, a)| unwaited(a)).collect();
         assert!(rules6.iter().any(|r| r.contains("--icmpv6-type 134 -j DROP")), "router messages still held: {rules6:?}");
         assert!(!rules6.iter().any(|r| r == "-A CAPTUN-IN6-192-168-137-0 -j DROP"), "not all IPv6 on the port: {rules6:?}");
         // A port that only the devices use stays held as a whole.
         let ((apply, _), _) = linux_steps(&config(false, false, false));
-        assert!(apply.iter().any(|(_, a)| a.join(" ") == "-I INPUT -i wlan0 -j CAPTUN-IN-192-168-137-0"));
+        assert!(apply.iter().any(|(_, a)| unwaited(a) == "-I INPUT -i wlan0 -j CAPTUN-IN-192-168-137-0"));
     }
 
     #[test]
     fn linux_only_refuses_router_messages_when_everything_is_allowed() {
         let ((apply, cleanup), (apply6, cleanup6)) = linux_steps(&config(true, true, true));
         assert!(apply.is_empty() && cleanup.is_empty());
-        let rules: Vec<String> = apply6.iter().map(|(_, a)| a.join(" ")).collect();
+        let rules: Vec<String> = apply6.iter().map(|(_, a)| unwaited(a)).collect();
         assert_eq!(
             rules,
             [
@@ -1072,5 +1173,93 @@ mod tests {
     fn chain_names_fit_iptables() {
         assert!(chain("FWD", "255.255.255.0/24".parse().unwrap()).len() <= 28);
         assert!(chain("IN6", "255.255.255.0/24".parse().unwrap()).len() <= 28);
+    }
+
+    /// DHCP, DNS at the gateway and the web version are accepted in the
+    /// device rules' chain, not handed back to INPUT, where ufw's chains
+    /// come next and would drop them; nothing else is accepted there.
+    #[test]
+    fn linux_accepts_what_sharing_needs_ahead_of_the_systems_firewall() {
+        for mask in 0..8u8 {
+            let config = with_web(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            let ((apply, _), _) = linux_steps(&config);
+            let accepted: Vec<String> = apply.iter().map(|(_, a)| unwaited(a)).filter(|r| r.ends_with("-j ACCEPT")).collect();
+            if apply.is_empty() {
+                continue;
+            }
+            let mut wanted = vec![
+                "-A CAPTUN-IN-192-168-137-0 -p udp --dport 67 -j ACCEPT",
+                "-A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p udp --dport 53 -j ACCEPT",
+                "-A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p tcp --dport 53 -j ACCEPT",
+            ];
+            if !config.reach.this_computer {
+                wanted.push("-A CAPTUN-IN-192-168-137-0 -d 192.168.137.1 -p tcp --dport 7373 -j ACCEPT");
+            }
+            if !config.reach.this_computer || !config.reach.home_network {
+                assert_eq!(accepted, wanted, "with {:?}", config.reach);
+            } else {
+                assert!(accepted.is_empty(), "{accepted:?}");
+            }
+        }
+    }
+
+    /// Every Linux command waits for the lock another program may hold on
+    /// iptables, instead of failing at once.
+    #[test]
+    fn every_linux_command_waits_for_the_iptables_lock() {
+        for mask in 0..8u8 {
+            let mut config = config(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+            config.also_way_out = mask % 3 == 0;
+            let ((apply, cleanup), (apply6, cleanup6)) = linux_steps(&config);
+            for (program, args) in apply.iter().chain(&cleanup).chain(&apply6).chain(&cleanup6) {
+                assert!(program == "iptables" || program == "ip6tables", "{program}");
+                assert_eq!(args[..2], ["-w", "5"], "{program} {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rules_a_killed_run_left_are_found_whatever_their_networks() {
+        let listing = "-P INPUT ACCEPT\n\
+                       -P FORWARD DROP\n\
+                       -N CAPTUN-FWD-10-73-0-0\n\
+                       -N CAPTUN-IN-192-168-137-0\n\
+                       -N DOCKER\n\
+                       -A INPUT -i eth1 -s 10.73.0.0/24 -j CAPTUN-IN-192-168-137-0\n\
+                       -A INPUT -i lo -j ACCEPT\n\
+                       -A INPUT -m comment --comment \"not ours: CAPTUN-IN\" -j ACCEPT\n\
+                       -A FORWARD -i eth1 -j CAPTUN-FWD-10-73-0-0\n\
+                       -A FORWARD -j DOCKER\n\
+                       -A CAPTUN-IN-192-168-137-0 -p udp --dport 67 -j ACCEPT\n\
+                       -A CAPTUN-IN-192-168-137-0 -j DROP\n";
+        let lift: Vec<String> = leftovers("iptables", listing).iter().map(|(p, a)| format!("{p} {}", a.join(" "))).collect();
+        assert_eq!(
+            lift,
+            [
+                // Unhooked first, as put in,
+                "iptables -w 5 -D INPUT -i eth1 -s 10.73.0.0/24 -j CAPTUN-IN-192-168-137-0",
+                "iptables -w 5 -D FORWARD -i eth1 -j CAPTUN-FWD-10-73-0-0",
+                // then emptied, then removed.
+                "iptables -w 5 -F CAPTUN-FWD-10-73-0-0",
+                "iptables -w 5 -F CAPTUN-IN-192-168-137-0",
+                "iptables -w 5 -X CAPTUN-FWD-10-73-0-0",
+                "iptables -w 5 -X CAPTUN-IN-192-168-137-0",
+            ]
+        );
+        let ip6 = "-P INPUT ACCEPT\n-N CAPTUN-IN6-10-73-0-0\n-A INPUT -i eth1 -j CAPTUN-IN6-10-73-0-0\n";
+        assert_eq!(leftovers("ip6tables", ip6).len(), 3);
+        assert!(leftovers("ip6tables", ip6).iter().all(|(program, _)| program == "ip6tables"));
+        assert!(leftovers("iptables", "-P INPUT ACCEPT\n-N DOCKER\n-A FORWARD -j DOCKER\n").is_empty());
+        assert!(leftovers("iptables", "").is_empty());
+    }
+
+    #[test]
+    fn a_quoted_value_in_iptables_list_is_one_word() {
+        assert_eq!(
+            words(r#"-A INPUT -m comment --comment "a \"b\" c" -j ACCEPT"#),
+            ["-A", "INPUT", "-m", "comment", "--comment", r#"a "b" c"#, "-j", "ACCEPT"]
+        );
+        assert_eq!(words("-A INPUT  -i eth0 -j X"), ["-A", "INPUT", "-i", "eth0", "-j", "X"]);
+        assert_eq!(words(r#"--comment """#), ["--comment", ""]);
     }
 }

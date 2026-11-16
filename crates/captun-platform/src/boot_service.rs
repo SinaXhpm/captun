@@ -212,6 +212,9 @@ fn systemd_unit(program: &Path, uid: u32) -> Result<String, String> {
          Restart=on-failure\n\
          RestartSec=3\n\
          TimeoutStopSec=20\n\
+         # Every device connection the service carries is an open file: far\n\
+         # more than the 1024 systemd gives by default.\n\
+         LimitNOFILE=65536\n\
          RuntimeDirectory=captun\n\
          RuntimeDirectoryMode=0755\n\
          ConfigurationDirectory=captun\n\
@@ -224,7 +227,7 @@ fn systemd_unit(program: &Path, uid: u32) -> Result<String, String> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
 
     use super::{BeforeStart, Manager, Standing, UNIT, systemd_unit};
 
@@ -243,11 +246,13 @@ mod linux {
         Ok(())
     }
 
+    /// How long `systemctl` gets: longer than systemd's own default wait
+    /// for a unit to start (90 s), so its own answer comes first.
+    const SYSTEMCTL_LIMIT: Duration = Duration::from_secs(120);
+
     /// What `systemctl <args>` printed, and whether it said yes.
     fn systemctl(args: &[&str]) -> Result<(bool, String), String> {
-        let output = std::process::Command::new("systemctl")
-            .args(args)
-            .output()
+        let output = crate::tools::output_within(std::process::Command::new("systemctl").args(args), SYSTEMCTL_LIMIT)
             .map_err(|e| format!("cannot run systemctl: {e}"))?;
         let said = if output.stdout.is_empty() { &output.stderr } else { &output.stdout };
         Ok((output.status.success(), String::from_utf8_lossy(said).trim().to_owned()))
@@ -325,7 +330,7 @@ mod windows {
         ptr,
         sync::{
             Mutex, OnceLock,
-            atomic::{AtomicPtr, AtomicU32, Ordering},
+            atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -639,6 +644,35 @@ mod windows {
     static STATUS: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     /// Counts the reports of a state that is still under way.
     static CHECKPOINT: AtomicU32 = AtomicU32::new(0);
+    /// Set once the body has returned and "stopped" was reported: nothing
+    /// is reported after that.
+    static ENDED: Mutex<bool> = Mutex::new(false);
+    /// A stop is under way, and is being reported again and again.
+    static STOPPING: AtomicBool = AtomicBool::new(false);
+    /// How often a stop still under way is reported again: well inside the
+    /// wait hint ([`PATIENCE`]), so Windows sees a slow stop progressing
+    /// rather than hung.
+    const STOP_REPORT_EVERY: Duration = Duration::from_secs(5);
+
+    fn ended() -> std::sync::MutexGuard<'static, bool> {
+        ENDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Reports "stopping" every `every` until `ended` is set, with a new
+    /// checkpoint each time (in [`report`]): until the body has done all it
+    /// does on a stop (stopping the hotspot, putting the system's settings
+    /// back, each tool within its own time limit).
+    fn report_stopping_until_ended(ended: &Mutex<bool>, every: Duration, report: impl Fn()) {
+        loop {
+            std::thread::sleep(every);
+            let ended = ended.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *ended {
+                return;
+            }
+            // While `ended` is held, so never after "stopped".
+            report();
+        }
+    }
 
     /// Reports the service's state to Windows. `code` is its own exit code,
     /// for a stop that was a failure.
@@ -668,7 +702,21 @@ mod windows {
     unsafe extern "system" fn control(control: u32, _event: u32, _data: *mut c_void, _context: *mut c_void) -> u32 {
         match control {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+                // Held while reporting: never "stopping" after "stopped".
+                let ended = ended();
+                if *ended {
+                    return NO_ERROR;
+                }
                 report(SERVICE_STOP_PENDING, 0);
+                drop(ended);
+                if !STOPPING.swap(true, Ordering::SeqCst) {
+                    let spawned = std::thread::Builder::new().name("captun-stopping".into()).spawn(|| {
+                        report_stopping_until_ended(&ENDED, STOP_REPORT_EVERY, || report(SERVICE_STOP_PENDING, 0));
+                    });
+                    if let Err(e) = spawned {
+                        tracing::warn!("cannot keep telling Windows the service is stopping: {e}");
+                    }
+                }
                 if let Some(stop) = STOP.get() {
                     let _ = stop.send(true);
                 }
@@ -699,6 +747,8 @@ mod windows {
             Some(body) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(ServiceRun { stop: asked }))).unwrap_or(1),
             None => 1,
         };
+        let mut ended = ended();
+        *ended = true;
         report(SERVICE_STOPPED, code);
     }
 
@@ -764,6 +814,32 @@ mod windows {
             }
         }
 
+        /// A stop still under way is reported again and again, each time
+        /// with a new checkpoint, and never once the body has ended.
+        #[test]
+        fn a_slow_stop_is_reported_until_the_body_ends() {
+            use std::sync::{Arc, atomic::AtomicUsize};
+            let ended = Arc::new(Mutex::new(false));
+            let reports = Arc::new(AtomicUsize::new(0));
+            let reporter = {
+                let (ended, reports) = (Arc::clone(&ended), Arc::clone(&reports));
+                std::thread::spawn(move || {
+                    report_stopping_until_ended(&ended, Duration::from_millis(20), || {
+                        reports.fetch_add(1, Ordering::SeqCst);
+                    })
+                })
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            let so_far = reports.load(Ordering::SeqCst);
+            assert!(so_far >= 3, "{so_far} reports in 300 ms");
+            // The body returns: "stopped" goes out with `ended` held.
+            *ended.lock().unwrap() = true;
+            let at_end = reports.load(Ordering::SeqCst);
+            reporter.join().unwrap();
+            assert!(reports.load(Ordering::SeqCst) <= at_end, "nothing after the end");
+            assert!(STOP_REPORT_EVERY * 4 < PATIENCE, "well inside the wait hint Windows is given");
+        }
+
         /// Run from a console (as a test is), the program is not a service:
         /// Windows says so at once, and nothing of the body runs.
         #[test]
@@ -822,6 +898,7 @@ mod tests {
         assert!(unit.contains("\nExecStart=/usr/bin/captun-daemon --config /etc/captun/captun.toml --owner-uid 1000\n"), "{unit}");
         assert!(unit.contains("\nRestart=on-failure\n") && unit.contains("\nWantedBy=multi-user.target\n"), "{unit}");
         assert!(unit.contains("\nConfigurationDirectoryMode=0700\n"), "its settings are root's alone: {unit}");
+        assert!(unit.contains("\nLimitNOFILE=65536\n"), "room for many devices' connections: {unit}");
         assert!(!unit.contains("User="), "as root: {unit}");
         // A path systemd would read its own way is refused, not escaped.
         for odd in ["/opt/My Apps/captun-daemon", "/tmp/.mount_Captun%n/usr/bin/captun-daemon", "captun-daemon", "/usr/bin/captun-daemon;reboot", "/usr/bin/$HOME"] {

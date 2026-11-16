@@ -2,13 +2,16 @@
 //! PBKDF2-HMAC-SHA512 hash in the data folder, and sessions held in memory
 //! (a restart signs everyone out). Wrong passwords from one address lock it
 //! out for longer and longer, and passwords are checked one at a time, so
-//! guessing is slow and cannot tie up the processor.
+//! guessing is slow and cannot tie up the processor. Each try counts before
+//! it is checked, an address has one check under way at most, and only a few
+//! wait their turn in all: a flood is told to wait instead of queueing the
+//! admin behind it.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Write},
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -35,6 +38,10 @@ const MAX_SESSIONS: usize = 64;
 /// Wrong passwords from one address allowed before it has to wait.
 const FREE_TRIES: u32 = 5;
 const MAX_WAIT: Duration = Duration::from_secs(300);
+/// Sign-in checks waiting or under way at once, from all addresses. Each
+/// takes a good fraction of a second, so the admin never waits long behind
+/// others; more are told to try again.
+const MAX_CHECKS: usize = 4;
 const FILE: &str = "admin-password.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +68,9 @@ struct Failures {
 pub(crate) enum AuthError {
     /// Too many wrong passwords from this address: try again after this long.
     Wait(Duration),
+    /// A sign-in from this address is being checked already, or too many
+    /// from everywhere are: try again in a moment.
+    Busy,
     /// Not a password Captun takes (too short, too long).
     Rejected(String),
     Io(io::Error),
@@ -70,6 +80,7 @@ impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Wait(wait) => write!(f, "Too many wrong passwords. Try again in {} s.", wait.as_secs().max(1)),
+            Self::Busy => f.write_str("Too many sign-ins at once. Wait a moment and try again."),
             Self::Rejected(why) => f.write_str(why),
             Self::Io(e) => write!(f, "The password could not be saved: {e}"),
         }
@@ -84,13 +95,40 @@ pub(crate) struct Auth {
     stored: Mutex<(Option<Stored>, Option<SystemTime>)>,
     sessions: Mutex<HashMap<String, Session>>,
     failures: Mutex<HashMap<IpAddr, Failures>>,
+    /// Who has a check waiting or under way (see [`MAX_CHECKS`]).
+    checks: Mutex<HashSet<IpAddr>>,
     /// One password check at a time: each costs a good fraction of a second.
-    checking: tokio::sync::Mutex<()>,
+    checking: Arc<tokio::sync::Mutex<()>>,
     rng: SystemRandom,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Who is asking, for counting connections and wrong passwords: the
+/// address, but an IPv6 one by its /64, which one visitor usually has whole
+/// and can take any address of.
+pub(crate) fn visitor(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        },
+    }
+}
+
+/// A place among the checks waiting or under way, given back when dropped.
+struct Place {
+    auth: Arc<Auth>,
+    from: IpAddr,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        lock(&self.auth.checks).remove(&self.from);
+    }
 }
 
 impl Auth {
@@ -104,7 +142,8 @@ impl Auth {
             stored: Mutex::new((stored, modified)),
             sessions: Mutex::default(),
             failures: Mutex::default(),
-            checking: tokio::sync::Mutex::new(()),
+            checks: Mutex::default(),
+            checking: Arc::default(),
             rng: SystemRandom::new(),
         })
     }
@@ -163,38 +202,84 @@ impl Auth {
         Ok(())
     }
 
+    /// Whether a sign-in from `from` would be checked now: not while that
+    /// address has to wait, has a check under way, or too many are waiting.
+    /// Asked before a sign-in's body is read, so those turned away cost nothing.
+    pub(crate) fn ready(&self, from: IpAddr) -> Result<(), AuthError> {
+        let from = visitor(from);
+        if let Some(wait) = self.must_wait(from) {
+            return Err(AuthError::Wait(wait));
+        }
+        let checks = lock(&self.checks);
+        if checks.contains(&from) || checks.len() >= MAX_CHECKS {
+            return Err(AuthError::Busy);
+        }
+        Ok(())
+    }
+
     /// Checks `password` for a sign-in from `from`. Wrong ones count against
     /// that address; while it has to wait, nothing is checked at all.
     pub(crate) async fn check(self: &Arc<Self>, password: String, from: IpAddr) -> Result<bool, AuthError> {
+        let from = visitor(from);
         if let Some(wait) = self.must_wait(from) {
             return Err(AuthError::Wait(wait));
         }
         let Some(stored) = self.refresh() else { return Ok(false) };
-        let _one_at_a_time = self.checking.lock().await;
-        let right = tokio::task::spawn_blocking(move || verify(&stored, &password)).await.unwrap_or(false);
+        let place = self.take_place(from)?;
+        let turn = self.checking.clone().lock_owned().await;
+        if let Some(wait) = self.must_wait(from) {
+            return Err(AuthError::Wait(wait));
+        }
+        // Counted before the slow part, so a try whose visitor gave up
+        // halfway counts too; a right password clears it below.
+        self.count_try(from);
+        // The turn and the place are held until the hash is done, even when
+        // the visitor goes meanwhile: one check at a time means just that.
+        let right = tokio::task::spawn_blocking(move || {
+            let _held = (turn, place);
+            verify(&stored, &password)
+        })
+        .await
+        .unwrap_or(false);
         let mut failures = lock(&self.failures);
         if right {
             failures.remove(&from);
-        } else {
-            let now = Instant::now();
-            if failures.len() > 4096 {
-                failures.retain(|_, f| f.wait_until > now);
-            }
-            let entry = failures.entry(from).or_insert(Failures { count: 0, wait_until: now });
-            entry.count += 1;
-            if entry.count >= FREE_TRIES {
-                let doubling = entry.count - FREE_TRIES;
-                let wait = Duration::from_secs(1u64 << doubling.min(16)).min(MAX_WAIT);
-                entry.wait_until = now + wait;
-            }
+        } else if let Some(entry) = failures.get_mut(&from) {
+            // The wait runs from the end of the check, not its start.
+            lock_out(entry, Instant::now());
         }
         Ok(right)
+    }
+
+    fn take_place(self: &Arc<Self>, from: IpAddr) -> Result<Place, AuthError> {
+        let mut checks = lock(&self.checks);
+        if checks.len() >= MAX_CHECKS || !checks.insert(from) {
+            return Err(AuthError::Busy);
+        }
+        Ok(Place { auth: self.clone(), from })
+    }
+
+    fn count_try(&self, from: IpAddr) {
+        let now = Instant::now();
+        let mut failures = lock(&self.failures);
+        if failures.len() > 4096 {
+            failures.retain(|_, f| f.wait_until > now);
+        }
+        let entry = failures.entry(from).or_insert(Failures { count: 0, wait_until: now });
+        entry.count = entry.count.saturating_add(1);
+        lock_out(entry, now);
     }
 
     fn must_wait(&self, from: IpAddr) -> Option<Duration> {
         let failures = lock(&self.failures);
         let entry = failures.get(&from)?;
         entry.wait_until.checked_duration_since(Instant::now()).filter(|w| !w.is_zero())
+    }
+
+    /// Holds the turn to check passwords, as a check under way does.
+    #[cfg(test)]
+    pub(crate) async fn hold_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.checking.clone().lock_owned().await
     }
 
     /// A new session's token: 256 random bits.
@@ -243,6 +328,16 @@ fn read(path: &Path) -> io::Result<Option<Stored>> {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {e}", path.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// Past the free tries, the address waits from `now`: twice as long for
+/// each try more, up to [`MAX_WAIT`].
+fn lock_out(entry: &mut Failures, now: Instant) {
+    if entry.count >= FREE_TRIES {
+        let doubling = entry.count - FREE_TRIES;
+        let wait = Duration::from_secs(1u64 << doubling.min(16)).min(MAX_WAIT);
+        entry.wait_until = now + wait;
     }
 }
 
@@ -324,6 +419,110 @@ mod tests {
         assert!(matches!(auth.check("correct horse battery".into(), from).await, Err(AuthError::Wait(_))), "even the right one waits");
         let other: IpAddr = "192.0.2.9".parse().unwrap();
         assert!(auth.check("correct horse battery".into(), other).await.unwrap(), "other addresses are not held");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_second_sign_in_from_the_same_address_is_refused_while_one_is_checked() {
+        let dir = temp_dir("one-each");
+        let auth = Arc::new(Auth::load(&dir).unwrap());
+        auth.set("correct horse battery").unwrap();
+        let from: IpAddr = "192.0.2.11".parse().unwrap();
+        // Polled in turn: the first takes its place, the second finds it taken.
+        let (first, second) = tokio::join!(auth.check("correct horse battery".into(), from), async {
+            let refused = auth.ready(from);
+            (refused, auth.check("correct horse battery".into(), from).await)
+        });
+        assert!(first.unwrap());
+        assert!(matches!(second, (Err(AuthError::Busy), Err(AuthError::Busy))), "{second:?}");
+        // Once it is done, the next one is checked.
+        assert!(auth.ready(from).is_ok());
+        assert!(auth.check("correct horse battery".into(), from).await.unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_sign_ins_cannot_queue_far_ahead_of_the_admin() {
+        let dir = temp_dir("flood");
+        let auth = Arc::new(Auth::load(&dir).unwrap());
+        auth.set("correct horse battery").unwrap();
+        let at = |n: u8| IpAddr::from([198, 51, 100, n]);
+        let turn = auth.hold_turn().await;
+        let waiting: Vec<_> = (1..=4).map(|n| tokio::spawn({
+            let auth = auth.clone();
+            async move { auth.check("nope nope".into(), at(n)).await }
+        })).collect();
+        // Let each take its place in the queue.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(auth.ready(at(5)), Err(AuthError::Busy)));
+        assert!(matches!(auth.check("correct horse battery".into(), at(5)).await, Err(AuthError::Busy)), "told to wait, not queued");
+        drop(turn);
+        for one in waiting {
+            assert!(!one.await.unwrap().unwrap());
+        }
+        assert!(auth.check("correct horse battery".into(), at(5)).await.unwrap(), "checked once the queue is short again");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_try_counts_before_it_is_checked() {
+        let dir = temp_dir("counted-first");
+        let auth = Arc::new(Auth::load(&dir).unwrap());
+        auth.set("correct horse battery").unwrap();
+        let from: IpAddr = "192.0.2.12".parse().unwrap();
+        for _ in 1..FREE_TRIES {
+            assert!(!auth.check("nope nope".into(), from).await.unwrap());
+        }
+        // The visitor gives up while the last free try is being checked.
+        let gave_up = tokio::time::timeout(Duration::ZERO, auth.check("nope nope".into(), from)).await;
+        assert!(gave_up.is_err(), "still being checked");
+        assert!(matches!(auth.ready(from), Err(AuthError::Wait(_))), "it counted all the same");
+        assert!(matches!(auth.check("correct horse battery".into(), from).await, Err(AuthError::Wait(_))));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_right_password_clears_the_wrong_ones_before_it() {
+        let dir = temp_dir("cleared");
+        let auth = Arc::new(Auth::load(&dir).unwrap());
+        auth.set("correct horse battery").unwrap();
+        let from: IpAddr = "192.0.2.13".parse().unwrap();
+        for _ in 1..FREE_TRIES {
+            assert!(!auth.check("nope nope".into(), from).await.unwrap());
+        }
+        assert!(auth.check("correct horse battery".into(), from).await.unwrap());
+        for _ in 1..FREE_TRIES {
+            assert!(!auth.check("nope nope".into(), from).await.unwrap());
+        }
+        assert!(auth.ready(from).is_ok(), "counted from zero again");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_ipv6_visitor_is_counted_by_its_64() {
+        let v = |s: &str| visitor(s.parse().unwrap());
+        assert_eq!(v("2001:db8:1:2:aaaa::1"), v("2001:db8:1:2:ffff:1:2:3"));
+        assert_ne!(v("2001:db8:1:2::1"), v("2001:db8:1:3::1"));
+        assert_eq!(v("2001:db8:1:2:aaaa::1"), "2001:db8:1:2::".parse::<IpAddr>().unwrap());
+        assert_eq!(v("::ffff:192.0.2.7"), "192.0.2.7".parse::<IpAddr>().unwrap(), "an IPv4 one written as IPv6");
+        assert_eq!(v("192.0.2.7"), "192.0.2.7".parse::<IpAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn wrong_passwords_lock_out_the_whole_ipv6_64() {
+        let dir = temp_dir("lockout-v6");
+        let auth = Arc::new(Auth::load(&dir).unwrap());
+        auth.set("correct horse battery").unwrap();
+        for n in 0..FREE_TRIES {
+            let from: IpAddr = format!("2001:db8:5:6::{}", n + 1).parse().unwrap();
+            assert!(!auth.check("nope nope".into(), from).await.unwrap());
+        }
+        let same: IpAddr = "2001:db8:5:6:ffff::9".parse().unwrap();
+        assert!(matches!(auth.check("correct horse battery".into(), same).await, Err(AuthError::Wait(_))));
+        let next: IpAddr = "2001:db8:5:7::1".parse().unwrap();
+        assert!(auth.check("correct horse battery".into(), next).await.unwrap(), "the next /64 is someone else");
         fs::remove_dir_all(dir).unwrap();
     }
 

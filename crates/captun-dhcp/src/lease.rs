@@ -5,10 +5,23 @@
 //! with the ACK. So a device that sends DISCOVERs under made-up MACs ties up
 //! each address for a minute, not for a whole lease, and only ACKed leases count
 //! as devices on the network.
+//!
+//! The pool keeps time on the system's steady clock (milliseconds since the
+//! pool was made), so setting the computer's clock never ends leases or holds
+//! early or late. Times leave it as Unix time only to be shown or saved. The
+//! leases can be saved and put back ([`SavedLeases`]), so a restart does not
+//! forget the devices on the network.
 
-use std::{collections::HashMap, net::Ipv4Addr};
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
+use serde::{Deserialize, Serialize};
 use tracing::warn;
+
+use crate::message::clean_hostname;
 
 /// How long an OFFER keeps its address for the device it was offered to.
 pub(crate) const OFFER_HOLD_MS: u64 = 60 * 1000;
@@ -25,8 +38,71 @@ pub struct Lease {
     pub mac: [u8; 6],
     pub ip: Ipv4Addr,
     pub hostname: Option<String>,
-    /// Absolute expiry in the caller's millisecond clock.
+    /// When the lease ends: Unix time in milliseconds from
+    /// [`LeasePool::leases`] and [`DhcpServer::leases`](crate::DhcpServer::leases),
+    /// the pool's own clock from [`LeasePool::active`].
     pub expires_at_ms: u64,
+}
+
+/// A pool's leases as saved between runs, to be put back with
+/// [`LeasePool::restore`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedLeases {
+    #[serde(default)]
+    pub leases: Vec<SavedLease>,
+}
+
+/// One saved lease.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedLease {
+    /// Written as `02:00:5e:10:00:01`.
+    #[serde(with = "mac_text")]
+    pub mac: [u8; 6],
+    pub ip: Ipv4Addr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// When the lease ends, as Unix time in milliseconds.
+    pub expires_unix_ms: u64,
+}
+
+/// A MAC address as text in the saved leases, for people reading the file.
+mod mac_text {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub(super) fn serialize<S: Serializer>(mac: &[u8; 6], serializer: S) -> Result<S::Ok, S::Error> {
+        let [a, b, c, d, e, f] = mac;
+        serializer.serialize_str(&format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}"))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 6], D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let mut mac = [0u8; 6];
+        let mut parts = text.split([':', '-']);
+        for byte in &mut mac {
+            let part = parts.next().filter(|p| p.len() == 2).ok_or_else(|| D::Error::custom("not a MAC address"))?;
+            *byte = u8::from_str_radix(part, 16).map_err(|_| D::Error::custom("not a MAC address"))?;
+        }
+        if parts.next().is_some() {
+            return Err(D::Error::custom("not a MAC address"));
+        }
+        Ok(mac)
+    }
+}
+
+/// The pool's clock: milliseconds since the pool was made, on the system's
+/// steady clock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Clock(Instant);
+
+impl Clock {
+    pub(crate) fn now_ms(self) -> u64 {
+        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// The computer's wall clock, as Unix time in milliseconds.
+fn unix_now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The one address a MAC has: offered, leased, or both while a leased device
@@ -63,11 +139,19 @@ pub struct LeasePool {
     start: u32,
     end: u32,
     ttl_ms: u64,
+    clock: Clock,
+    /// Goes up whenever what [`Self::saved`] gives changes.
+    revision: u64,
     by_mac: HashMap<[u8; 6], Binding>,
     /// Owner of every address that is leased or offered.
     by_ip: HashMap<u32, [u8; 6]>,
     /// Declined addresses, and until when they are not offered.
     declined: HashMap<u32, u64>,
+}
+
+/// An address checked by nobody: see [`LeasePool::offer_checked`].
+fn nobody_else(_: Ipv4Addr) -> bool {
+    false
 }
 
 impl LeasePool {
@@ -92,6 +176,8 @@ impl LeasePool {
             start,
             end,
             ttl_ms,
+            clock: Clock(Instant::now()),
+            revision: 0,
             by_mac: HashMap::new(),
             by_ip: HashMap::new(),
             declined: HashMap::new(),
@@ -100,6 +186,24 @@ impl LeasePool {
 
     pub fn ttl_ms(&self) -> u64 {
         self.ttl_ms
+    }
+
+    pub(crate) fn clock(&self) -> Clock {
+        self.clock
+    }
+
+    /// How many addresses the pool can hand out.
+    pub(crate) fn capacity(&self) -> u32 {
+        let all = (self.end - self.start).saturating_add(1);
+        let gateway = u32::from(self.gateway);
+        if (self.start..=self.end).contains(&gateway) { all - 1 } else { all }
+    }
+
+    /// Goes up whenever the leases to save change: one starts, is renewed,
+    /// released or declined, or saved ones are put back. Compare it with the
+    /// one seen at the last save to know when to save again.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Whether `mac` has an address here (offered or leased) at `now_ms`.
@@ -119,18 +223,36 @@ impl LeasePool {
         hostname: Option<String>,
         now_ms: u64,
     ) -> Option<Ipv4Addr> {
+        self.offer_checked(mac, requested, hostname, now_ms, &nobody_else)
+    }
+
+    /// [`Self::offer`], passing over the addresses `in_use` says another
+    /// device uses while any other is free. Only an address new to `mac` is
+    /// checked: after a restart, devices that kept theirs are not ones this
+    /// pool knows yet.
+    pub(crate) fn offer_checked(
+        &mut self,
+        mac: [u8; 6],
+        requested: Option<Ipv4Addr>,
+        hostname: Option<String>,
+        now_ms: u64,
+        in_use: &dyn Fn(Ipv4Addr) -> bool,
+    ) -> Option<Ipv4Addr> {
         self.reap(now_ms);
         let hold = now_ms.saturating_add(OFFER_HOLD_MS);
         if let Some(binding) = self.by_mac.get_mut(&mac) {
             binding.offered_until = Some(binding.offered_until.map_or(hold, |t| t.max(hold)));
             if hostname.is_some() {
+                if binding.leased(now_ms) && hostname != binding.hostname {
+                    self.revision += 1;
+                }
                 binding.hostname = hostname;
             }
             return Some(binding.ip);
         }
         let ip = requested
-            .filter(|ip| self.is_free_for(*ip, &mac) && !self.declined.contains_key(&u32::from(*ip)))
-            .or_else(|| self.lowest_free())?;
+            .filter(|ip| self.is_free_for(*ip, &mac) && !self.declined.contains_key(&u32::from(*ip)) && !in_use(*ip))
+            .or_else(|| self.lowest_free(in_use))?;
         self.declined.remove(&u32::from(ip));
         self.by_ip.insert(u32::from(ip), mac);
         self.by_mac.insert(mac, Binding { ip, hostname, leased_until: None, offered_until: Some(hold) });
@@ -142,10 +264,23 @@ impl LeasePool {
     /// the lease.
     ///
     /// A MAC this pool does not know may claim any free address (devices ask
-    /// for their old one back after this computer restarts; leases are not
-    /// saved). A MAC with a live lease may not move to another address: it
-    /// asks with DISCOVER and is offered its own.
+    /// for their old one back after this computer restarts, when its leases
+    /// were not saved or have run out). A MAC with a live lease may not move
+    /// to another address: it asks with DISCOVER and is offered its own.
     pub fn request(&mut self, mac: [u8; 6], requested: Ipv4Addr, hostname: Option<String>, now_ms: u64) -> Option<Ipv4Addr> {
+        self.request_checked(mac, requested, hostname, now_ms, &nobody_else)
+    }
+
+    /// [`Self::request`], refusing an address new to `mac` that `in_use` says
+    /// another device uses.
+    pub(crate) fn request_checked(
+        &mut self,
+        mac: [u8; 6],
+        requested: Ipv4Addr,
+        hostname: Option<String>,
+        now_ms: u64,
+        in_use: &dyn Fn(Ipv4Addr) -> bool,
+    ) -> Option<Ipv4Addr> {
         self.reap(now_ms);
         if !self.is_free_for(requested, &mac) {
             return None;
@@ -157,7 +292,7 @@ impl LeasePool {
         {
             return None;
         }
-        if own.is_none_or(|b| b.ip != requested) && self.declined.contains_key(&u32::from(requested)) {
+        if own.is_none_or(|b| b.ip != requested) && (self.declined.contains_key(&u32::from(requested)) || in_use(requested)) {
             return None;
         }
         // Any offer of another address is given up for the one asked for.
@@ -177,6 +312,7 @@ impl LeasePool {
         };
         self.by_ip.insert(u32::from(requested), mac);
         self.by_mac.insert(mac, Binding { ip: requested, hostname, leased_until: Some(leased_until), offered_until: None });
+        self.revision += 1;
         Some(requested)
     }
 
@@ -191,6 +327,7 @@ impl LeasePool {
             return false;
         }
         self.remove(mac);
+        self.revision += 1;
         true
     }
 
@@ -206,11 +343,13 @@ impl LeasePool {
         }
         self.remove(mac);
         self.declined.insert(u32::from(ip), now_ms.saturating_add(DECLINED_MS));
+        self.revision += 1;
         true
     }
 
-    /// The ACKed leases still valid at `now_ms`. Addresses that were only
-    /// offered are not listed: no device has confirmed them.
+    /// The ACKed leases still valid at `now_ms`, ending on the pool's clock.
+    /// Addresses that were only offered are not listed: no device has
+    /// confirmed them.
     pub fn active(&self, now_ms: u64) -> Vec<Lease> {
         self.by_mac
             .iter()
@@ -219,6 +358,74 @@ impl LeasePool {
                 Some(Lease { mac: *mac, ip: b.ip, hostname: b.hostname.clone(), expires_at_ms })
             })
             .collect()
+    }
+
+    /// The ACKed leases valid now, ending as Unix time in milliseconds.
+    pub fn leases(&self) -> Vec<Lease> {
+        self.leases_at(self.clock.now_ms(), unix_now_ms())
+    }
+
+    fn leases_at(&self, now_ms: u64, unix_now_ms: u64) -> Vec<Lease> {
+        let mut leases = self.active(now_ms);
+        for lease in &mut leases {
+            lease.expires_at_ms = unix_now_ms.saturating_add(lease.expires_at_ms - now_ms);
+        }
+        leases
+    }
+
+    /// The leases valid now, to be saved and put back after a restart with
+    /// [`Self::restore`]. In address order, so a file written from them
+    /// changes only where the leases do.
+    pub fn saved(&self) -> SavedLeases {
+        self.saved_at(self.clock.now_ms(), unix_now_ms())
+    }
+
+    pub(crate) fn saved_at(&self, now_ms: u64, unix_now_ms: u64) -> SavedLeases {
+        let mut leases: Vec<SavedLease> = self
+            .leases_at(now_ms, unix_now_ms)
+            .into_iter()
+            .map(|lease| SavedLease { mac: lease.mac, ip: lease.ip, hostname: lease.hostname, expires_unix_ms: lease.expires_at_ms })
+            .collect();
+        leases.sort_by_key(|lease| lease.ip);
+        SavedLeases { leases }
+    }
+
+    /// Puts saved leases back, as on a fresh start, so their devices keep
+    /// their addresses and count as known. Leases that ended, addresses
+    /// outside the range (or the gateway), and a MAC or address already
+    /// taken here or earlier in `saved` are left out. A lease put back never
+    /// lasts longer than a whole lease from now, whatever the clock did while
+    /// the service was not running. Returns how many were put back.
+    pub fn restore(&mut self, saved: &SavedLeases) -> usize {
+        let now_ms = self.clock.now_ms();
+        self.restore_at(saved, now_ms, unix_now_ms())
+    }
+
+    pub(crate) fn restore_at(&mut self, saved: &SavedLeases, now_ms: u64, unix_now_ms: u64) -> usize {
+        let mut restored = 0;
+        for lease in &saved.leases {
+            let key = u32::from(lease.ip);
+            if lease.expires_unix_ms <= unix_now_ms
+                || !self.in_range(lease.ip)
+                || self.by_mac.contains_key(&lease.mac)
+                || self.by_ip.contains_key(&key)
+            {
+                continue;
+            }
+            let left = (lease.expires_unix_ms - unix_now_ms).min(self.ttl_ms);
+            let hostname = lease.hostname.as_deref().and_then(|name| clean_hostname(name.as_bytes()));
+            self.declined.remove(&key);
+            self.by_ip.insert(key, lease.mac);
+            self.by_mac.insert(
+                lease.mac,
+                Binding { ip: lease.ip, hostname, leased_until: Some(now_ms.saturating_add(left)), offered_until: None },
+            );
+            restored += 1;
+        }
+        if restored > 0 {
+            self.revision += 1;
+        }
+        restored
     }
 
     fn remove(&mut self, mac: &[u8; 6]) {
@@ -238,13 +445,16 @@ impl LeasePool {
         self.in_range(ip) && self.by_ip.get(&u32::from(ip)).is_none_or(|owner| owner == mac)
     }
 
-    /// The lowest free address that nobody declined; failing that, the one
-    /// declined longest ago, so declines can never use the whole pool up.
-    fn lowest_free(&self) -> Option<Ipv4Addr> {
+    /// The lowest free address that nobody declined and `in_use` does not
+    /// name; failing that, the one declined longest ago, so declines can never
+    /// use the whole pool up; failing that, the lowest one `in_use` names (it
+    /// may be wrong, and a device that finds the address taken declines it).
+    fn lowest_free(&self, in_use: &dyn Fn(Ipv4Addr) -> bool) -> Option<Ipv4Addr> {
         let free = |v: &u32| Ipv4Addr::from(*v) != self.gateway && !self.by_ip.contains_key(v);
         (self.start..=self.end)
-            .find(|v| free(v) && !self.declined.contains_key(v))
+            .find(|v| free(v) && !self.declined.contains_key(v) && !in_use(Ipv4Addr::from(*v)))
             .or_else(|| self.declined.iter().filter(|&(v, _)| free(v)).min_by_key(|&(v, until)| (*until, *v)).map(|(v, _)| *v))
+            .or_else(|| (self.start..=self.end).find(free))
             .map(Ipv4Addr::from)
     }
 
@@ -500,5 +710,161 @@ mod tests {
         // Near the top of the address space the cut cannot overflow.
         let top = LeasePool::new(GW, Ipv4Addr::new(255, 255, 255, 250), Ipv4Addr::BROADCAST, HOUR);
         assert_eq!(top.end, u32::MAX);
+    }
+
+    /// The leases A and B hold, saved at `now` on the pool's clock while the
+    /// wall clock says `unix`.
+    fn saved_with_two(now: u64, unix: u64) -> (SavedLeases, Ipv4Addr, Ipv4Addr) {
+        let mut p = pool();
+        let a = join(&mut p, A, 0);
+        p.offer(B, None, Some("phone".into()), 0);
+        let b = p.request(B, Ipv4Addr::new(10, 7, 0, 3), None, 0).unwrap();
+        (p.saved_at(now, unix), a, b)
+    }
+
+    #[test]
+    fn saved_leases_come_back_after_a_restart() {
+        const UNIX: u64 = 1_800_000_000_000;
+        // Saved ten minutes into the leases.
+        let (saved, a, b) = saved_with_two(600_000, UNIX);
+        assert_eq!(saved.leases.len(), 2);
+        assert_eq!((saved.leases[0].ip, saved.leases[1].ip), (a, b), "in address order");
+        assert_eq!(saved.leases[0].expires_unix_ms, UNIX + HOUR - 600_000);
+        assert_eq!(saved.leases[1].hostname.as_deref(), Some("phone"));
+
+        // Back a minute later, on a fresh pool whose clock started at 0.
+        let mut back = pool();
+        let revision = back.revision();
+        assert_eq!(back.restore_at(&saved, 5, UNIX + 60_000), 2);
+        assert!(back.revision() > revision, "something to save again");
+        assert!(back.knows(&A, 5) && back.knows(&B, 5), "known devices, not new ones");
+        let mut leases = back.active(5);
+        leases.sort_by_key(|lease| lease.ip);
+        assert_eq!((leases[0].ip, leases[0].expires_at_ms), (a, 5 + HOUR - 660_000));
+        assert_eq!((leases[1].mac, leases[1].hostname.as_deref()), (B, Some("phone")));
+        // Their addresses stay theirs: a newcomer is offered the one left.
+        assert_eq!(back.offer([2, 0, 0, 0, 0, 9], Some(a), None, 6), Some(END));
+        assert_eq!(back.request(A, a, None, 7), Some(a), "a renewal is an ACK");
+    }
+
+    #[test]
+    fn a_restored_lease_never_outlasts_a_whole_lease() {
+        // Saved when the wall clock was a day ahead; it has been set back since.
+        const UNIX: u64 = 1_800_000_000_000;
+        let (saved, ..) = saved_with_two(0, UNIX + 24 * HOUR);
+        let mut back = pool();
+        assert_eq!(back.restore_at(&saved, 100, UNIX), 2);
+        assert!(back.active(100).iter().all(|lease| lease.expires_at_ms == 100 + HOUR));
+    }
+
+    #[test]
+    fn restoring_leaves_out_what_cannot_be_right() {
+        const UNIX: u64 = 1_800_000_000_000;
+        let lease = |mac: [u8; 6], ip: Ipv4Addr, ends: u64| SavedLease { mac, ip, hostname: None, expires_unix_ms: ends };
+        let later = UNIX + 1000;
+        let saved = SavedLeases {
+            leases: vec![
+                // Ended, outside the range, the gateway.
+                lease(A, Ipv4Addr::new(10, 7, 0, 2), UNIX),
+                lease(A, Ipv4Addr::new(10, 7, 0, 99), later),
+                lease(A, GW, later),
+                // Kept; then its MAC again, and its address again.
+                lease(A, Ipv4Addr::new(10, 7, 0, 3), later),
+                lease(A, Ipv4Addr::new(10, 7, 0, 4), later),
+                lease(B, Ipv4Addr::new(10, 7, 0, 3), later),
+                SavedLease { hostname: Some("evil\u{1b}[2J\nname".into()), ..lease(B, Ipv4Addr::new(10, 7, 0, 4), later) },
+            ],
+        };
+        let mut p = pool();
+        assert_eq!(p.restore_at(&saved, 0, UNIX), 2);
+        let mut leases = p.active(0);
+        leases.sort_by_key(|lease| lease.ip);
+        assert_eq!(leases.iter().map(|l| (l.mac, l.ip)).collect::<Vec<_>>(), [(A, Ipv4Addr::new(10, 7, 0, 3)), (B, END)]);
+        assert_eq!(leases[1].hostname.as_deref(), Some("evil[2Jname"), "no control characters from a file either");
+        // Nothing to put back changes nothing.
+        let revision = p.revision();
+        assert_eq!(p.restore_at(&SavedLeases::default(), 0, UNIX), 0);
+        assert_eq!(p.revision(), revision);
+    }
+
+    #[test]
+    fn the_revision_moves_with_the_leases_to_save() {
+        let mut p = pool();
+        let mut seen = p.revision();
+        let mut moved = |p: &LeasePool| {
+            let now = p.revision();
+            let moved = now != seen;
+            seen = now;
+            moved
+        };
+        let a = p.offer(A, None, None, 0).unwrap();
+        assert!(!moved(&p), "an offer is not saved");
+        p.request(A, a, None, 1);
+        assert!(moved(&p), "the lease starts");
+        p.request(A, a, None, 2);
+        assert!(moved(&p), "a renewal moves its end");
+        p.offer(A, None, Some("laptop".into()), 3);
+        assert!(moved(&p), "its name changed");
+        p.offer(A, None, Some("laptop".into()), 4);
+        assert!(!moved(&p), "the same name again");
+        assert!(!p.release(&A, Ipv4Addr::new(10, 7, 0, 4), None));
+        assert!(!moved(&p), "nothing released");
+        assert!(p.release(&A, a, None));
+        assert!(moved(&p));
+        join(&mut p, B, 5);
+        moved(&p);
+        assert!(p.decline(&B, None, 6));
+        assert!(moved(&p));
+    }
+
+    #[test]
+    fn the_saved_form_reads_and_writes_as_text() {
+        let saved = SavedLeases {
+            leases: vec![SavedLease { mac: [2, 0, 0x5e, 0x10, 0xab, 1], ip: START, hostname: None, expires_unix_ms: 7 }],
+        };
+        let text = serde_json::to_string(&saved).unwrap();
+        assert_eq!(text, r#"{"leases":[{"mac":"02:00:5e:10:ab:01","ip":"10.7.0.2","expires_unix_ms":7}]}"#);
+        assert_eq!(serde_json::from_str::<SavedLeases>(&text).unwrap(), saved);
+        let dashes = r#"{"leases":[{"mac":"02-00-5E-10-AB-01","ip":"10.7.0.2","expires_unix_ms":7}]}"#;
+        assert_eq!(serde_json::from_str::<SavedLeases>(dashes).unwrap(), saved);
+        assert_eq!(serde_json::from_str::<SavedLeases>("{}").unwrap(), SavedLeases::default());
+        for mac in ["02:00:5e:10:ab", "02:00:5e:10:ab:01:02", "02:00:5e:10:ab:1", "zz:00:5e:10:ab:01"] {
+            let text = format!(r#"{{"leases":[{{"mac":"{mac}","ip":"10.7.0.2","expires_unix_ms":7}}]}}"#);
+            assert!(serde_json::from_str::<SavedLeases>(&text).is_err(), "{mac}");
+        }
+    }
+
+    #[test]
+    fn leases_end_as_unix_time_when_shown() {
+        let mut p = pool();
+        join(&mut p, A, 0);
+        let shown = p.leases_at(1000, 1_800_000_000_000);
+        assert_eq!(shown[0].expires_at_ms, 1_800_000_000_000 + HOUR - 1000);
+    }
+
+    #[test]
+    fn addresses_another_device_uses_are_passed_over() {
+        // Before the restart a device kept .2 and still uses it.
+        let theirs = START;
+        let in_use = |ip: Ipv4Addr| ip == theirs;
+        let mut p = pool();
+        assert_eq!(p.offer_checked(B, None, None, 0, &in_use), Some(Ipv4Addr::new(10, 7, 0, 3)), "the next one");
+        assert_eq!(p.offer_checked([2, 0, 0, 0, 0, 3], Some(theirs), None, 0, &in_use), Some(END), "not even when asked for");
+        assert_eq!(p.request_checked([2, 0, 0, 0, 0, 4], theirs, None, 0, &in_use), None, "nor claimed");
+        // Only addresses new to a device are checked.
+        let mut q = pool();
+        let a = join(&mut q, A, 0);
+        assert_eq!(q.request_checked(A, a, None, 1, &|_| true), Some(a), "its own lease renews");
+        // With nothing else free, one in use is still offered: the check
+        // may be wrong, and a device that finds it taken declines it.
+        let mut r = pool();
+        assert_eq!(r.offer_checked(A, None, None, 0, &|_| true), Some(START));
+    }
+
+    #[test]
+    fn the_capacity_leaves_out_the_gateway() {
+        assert_eq!(pool().capacity(), 3);
+        assert_eq!(LeasePool::new(Ipv4Addr::new(10, 7, 0, 3), START, END, HOUR).capacity(), 2);
+        assert_eq!(LeasePool::new(GW, START, Ipv4Addr::new(10, 255, 255, 254), HOUR).capacity(), MAX_POOL_ADDRESSES);
     }
 }

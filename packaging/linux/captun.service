@@ -12,6 +12,9 @@ ExecStart=/bin/sh -c 'exec /usr/bin/captun-daemon --config /etc/captun/captun.to
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=20
+# Every device connection the service carries is an open file: far more
+# than the 1024 systemd gives by default.
+LimitNOFILE=65536
 RuntimeDirectory=captun
 RuntimeDirectoryMode=0755
 ConfigurationDirectory=captun

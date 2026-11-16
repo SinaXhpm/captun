@@ -35,6 +35,9 @@ pub(crate) async fn run(hub: Arc<Hub>) {
         // The proxy server follows the settings too; a port it could not
         // take is tried again.
         hub.reconcile_proxy().await;
+        // Cable sharing follows its adapter if it was plugged in again.
+        hub.check_cable_port().await;
+        hub.save_cable_leases().await;
 
         // Start and stop own the status while they run: observe_hotspot leaves
         // it alone while they hold the control lock. A transition Windows

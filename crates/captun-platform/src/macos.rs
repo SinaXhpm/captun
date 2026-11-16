@@ -80,7 +80,9 @@ impl HotspotBackend for InternetSharing {
 
 /// MAC addresses `arp` currently sees on `interface`.
 async fn arp_table(interface: &str) -> Vec<captun_core::MacAddr> {
-    let Ok(out) = tokio::process::Command::new("/usr/sbin/arp").args(["-an", "-i", interface]).output().await else {
+    let mut arp = tokio::process::Command::new("/usr/sbin/arp");
+    arp.args(["-an", "-i", interface]);
+    let Ok(out) = crate::tools::output_within_async(&mut arp, crate::tools::TOOL_LIMIT).await else {
         return Vec::new();
     };
     // "? (192.168.2.2) at a:b:c:1:2:3 on bridge100 ifscope [bridge]"

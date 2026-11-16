@@ -374,6 +374,10 @@ export interface ServiceStatus {
   proxy?: ProxyStatus;
   /** Who keeps the settings: the app that started the service, or the service itself. */
   settings?: "app" | "service" | "service_empty";
+  /** About the settings the service read as it started: a file it could not
+   * use and set aside, or settings this version does not know; gone once
+   * settings are saved again. */
+  settings_notice?: string | null;
   /** Each outbound's last health check. */
   egress_health?: EgressHealth[];
 }
@@ -390,6 +394,8 @@ export interface ProxyStatus {
   addresses: ProxyAddress[];
   /** How many devices used it in the last few minutes. */
   devices: number;
+  /** New connections were turned away in the last minute: it had as many as it takes. */
+  full?: boolean;
 }
 
 export interface ProxyAddress {
@@ -458,6 +464,8 @@ export interface RoutingStatus {
    * up, where the system can tell. Missing from services before it was added.
    */
   dropped_packets?: number | null;
+  /** New connections were turned away in the last minute: Captun carries as many as it can. */
+  full?: boolean;
 }
 
 export type XrayState = "idle" | "missing" | "starting" | "running" | "failed";

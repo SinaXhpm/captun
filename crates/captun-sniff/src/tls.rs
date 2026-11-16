@@ -12,6 +12,9 @@ const MAX_RECORD: usize = 16_384 + 256;
 /// Hellos with large post-quantum key shares are ~2 KB; anything near this
 /// limit is not a real browser.
 const MAX_HELLO: usize = 64 * 1024;
+/// ALPN names kept at most. Browsers offer two or three; a hello made up to
+/// list thousands of tiny ones must not cost a string each.
+const MAX_ALPN: usize = 16;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientHello {
@@ -98,12 +101,17 @@ fn parse_server_name(data: &[u8]) -> Option<String> {
     None
 }
 
+/// The ALPN names offered, the first [`MAX_ALPN`] that are not empty.
 fn parse_alpn(data: &[u8]) -> Vec<String> {
     let mut protocols = Vec::new();
     let Some(list) = Reader::new(data).vec16() else { return protocols };
     let mut list = Reader::new(list);
-    while let Some(proto) = list.vec8() {
-        if let Ok(proto) = std::str::from_utf8(proto) {
+    while protocols.len() < MAX_ALPN
+        && let Some(proto) = list.vec8()
+    {
+        if let Ok(proto) = std::str::from_utf8(proto)
+            && !proto.is_empty()
+        {
             protocols.push(proto.to_owned());
         }
     }
@@ -146,6 +154,23 @@ mod tests {
         assert_eq!(parse_client_hello(b"\x17\x03\x03\x00\x05hello"), Sniff::NoMatch, "application data");
         assert_eq!(parse_client_hello(b"\x16\x03\x03\x00\x04\x02\x00\x00\x00"), Sniff::NoMatch, "ServerHello");
         assert_eq!(parse_client_hello(b"\x16\x03\x03\x00\x00"), Sniff::NoMatch, "empty record");
+    }
+
+    #[test]
+    fn a_hello_listing_thousands_of_alpn_names_keeps_sixteen() {
+        // As many one-letter names as a hello holds, empty ones among them.
+        let names: Vec<String> = (0..10_000).map(|i| if i % 3 == 0 { String::new() } else { "x".to_owned() }).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let Sniff::Found(hello) = parse_client_hello(&records(&client_hello(Some("many.example"), &names), 16_000)) else {
+            panic!()
+        };
+        assert_eq!(hello.alpn.len(), MAX_ALPN);
+        assert!(hello.alpn.iter().all(|name| name == "x"), "an empty name was kept");
+        assert_eq!(hello.sni.as_deref(), Some("many.example"));
+
+        // The names a browser offers come through as they were.
+        let Sniff::Found(hello) = parse_client_hello(&client_hello_record(None, &["", "h2", "", "http/1.1"])) else { panic!() };
+        assert_eq!(hello.alpn, ["h2", "http/1.1"]);
     }
 
     #[test]
