@@ -200,6 +200,11 @@ Windows installers also include [WinDivert](https://github.com/basil00/WinDivert
 driver Captun uses on Windows. Its driver carries Microsoft's Windows Hardware
 Compatibility signature.
 
+## License
+
+Captun is released under the [MIT License](LICENSE). The third-party software
+listed above keeps its own license.
+
 ---
 
 <sub>Keywords: Wi-Fi hotspot manager,
