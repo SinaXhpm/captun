@@ -32,9 +32,6 @@ pub(crate) async fn run(hub: Arc<Hub>) {
         // The firewall's way in to the web version follows the settings; a
         // rule that could not be made is tried again now and then.
         hub.reconcile_web_access().await;
-        // The proxy server follows the settings too; a port it could not
-        // take is tried again.
-        hub.reconcile_proxy().await;
         // Cable sharing follows its adapter if it was plugged in again.
         hub.check_cable_port().await;
         hub.save_cable_leases().await;
@@ -93,8 +90,6 @@ pub(crate) async fn run(hub: Arc<Hub>) {
         let capacity_changed = hub.update_capacity(&stations);
         // Devices on the wired/USB access network are tracked by their DHCP leases.
         observed.extend(hub.access_leases());
-        // And those that use the proxy server, by the connections they open.
-        observed.extend(hub.proxy_clients());
         let changes = lock(&hub.registry).apply_snapshot(&observed, hub.now_ms());
         log_changes(&changes);
         // Right after the snapshot, so whoever just left is weighed too.

@@ -1,17 +1,13 @@
 //! The firewall's way in to what Captun lets other devices on this
 //! computer's networks reach: its web version, where the native app runs it
-//! for them (`web.enabled`), and its proxy server (`proxy.enabled`).
+//! for them (`web.enabled`).
 //!
 //! On Windows the firewall refuses a program's visitors until a rule lets
 //! them in, and asks the user about a program that listens without one. So
 //! the service opens the firewall first (`captun_platform::listen_firewall`:
 //! that program, its port, this computer's own networks) and says so in its
-//! status:
-//!
-//! - The web version runs without the service's rights, started by the
-//!   app, which starts it once it reads that its door is open.
-//! - The proxy server is the service's own, which listens once its door is
-//!   open.
+//! status. The web version runs without the service's rights, started by
+//! the app, which starts it once it reads that its door is open.
 //!
 //! A rule goes when its setting is turned off, when its port changes, and
 //! when the service stops. Where the firewall is not Captun's to open, the
@@ -92,14 +88,11 @@ struct State {
 
 impl FirewallDoor {
     /// For the service: the system's firewall, for the web version
-    /// installed beside this program, or for this program's own proxy
-    /// server.
+    /// installed beside this program.
     #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn system(kind: DoorKind) -> Self {
-        let service = std::env::current_exe().ok();
         let program = match kind {
-            DoorKind::WebVersion => service.map(|exe| listen_firewall::web_program_beside(&exe)),
-            DoorKind::ProxyServer => service,
+            DoorKind::WebVersion => std::env::current_exe().ok().map(|exe| listen_firewall::web_program_beside(&exe)),
         };
         Self::new(kind, program, |door| listen_firewall::open(door).map(|guard| Box::new(guard) as Guard), listen_firewall::managed())
     }
@@ -184,7 +177,6 @@ impl FirewallDoor {
     fn door(&self, port: u16) -> Result<Door, String> {
         let missing = || match self.kind {
             DoorKind::WebVersion => "Captun's web version is not installed beside the service".to_owned(),
-            DoorKind::ProxyServer => "the service cannot tell where its own program is".to_owned(),
         };
         let program = self.program.clone().ok_or_else(missing)?;
         if self.needs_program && !program.is_file() {
@@ -338,25 +330,5 @@ mod tests {
         let elsewhere = FirewallDoor::untouched(DoorKind::WebVersion);
         elsewhere.reconcile_at(Some(7373), Instant::now()).await;
         assert_eq!(elsewhere.standing(), Standing::Open(7373));
-    }
-
-    /// The proxy server's door names the service's own program, and stands
-    /// apart from the web version's.
-    #[tokio::test]
-    async fn each_program_has_a_door_of_its_own() {
-        let _one = ONE_AT_A_TIME.lock().await;
-        FAILING.store(0, Ordering::SeqCst);
-        log();
-        let proxy = FirewallDoor::new(DoorKind::ProxyServer, Some("captun-daemon".into()), fake, false);
-        let web = web();
-        let now = Instant::now();
-        proxy.reconcile_at(Some(7374), now).await;
-        web.reconcile_at(Some(7373), now).await;
-        assert_eq!(log(), ["open 7374 for captun-daemon", "open 7373 for captun-web"]);
-        proxy.reconcile_at(None, now).await;
-        assert_eq!(log(), ["close 7374"]);
-        assert_eq!((proxy.standing(), web.standing()), (Standing::Off, Standing::Open(7373)));
-        web.close().await;
-        log();
     }
 }

@@ -76,18 +76,6 @@ enabled = false
 port = 7373
 devices = false                 # devices on Captun's own networks may open it too
 
-# The proxy server: devices and programs that name this computer as their
-# proxy (SOCKS5 or HTTP, both on `port`) get the internet through Captun
-# without joining a network it shares, under the same rules and outbounds.
-[proxy]
-enabled = false
-port = 7374
-other_devices = true            # false: only programs on this computer
-socks5 = true
-http = true
-# username = "sara"              # ask for a name and password (both or neither)
-# password = "change-me"
-
 [[egress]]
 id = "direct"
 name = "Direct"

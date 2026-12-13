@@ -98,8 +98,6 @@ pub struct Config {
     pub portal: PortalConfig,
     #[serde(default)]
     pub web: WebConfig,
-    #[serde(default)]
-    pub proxy: ProxyConfig,
     #[serde(default = "default_egresses", rename = "egress")]
     pub egresses: Vec<EgressConfig>,
     #[serde(default, rename = "group", skip_serializing_if = "Vec::is_empty")]
@@ -121,7 +119,6 @@ impl Default for Config {
             tls_inspection: TlsInspectionConfig::default(),
             portal: PortalConfig::default(),
             web: WebConfig::default(),
-            proxy: ProxyConfig::default(),
             egresses: default_egresses(),
             groups: Vec::new(),
             clients: Vec::new(),
@@ -831,59 +828,6 @@ impl WebConfig {
 
 fn default_web_port() -> u16 {
     DEFAULT_WEB_PORT
-}
-
-/// The port Captun's proxy server listens on unless told another.
-pub const DEFAULT_PROXY_PORT: u16 = 7374;
-
-/// The lowest port the proxy server may be given: the ports below belong
-/// to the system's own services.
-pub const MIN_PROXY_PORT: u16 = 1024;
-
-/// The proxy server: devices and programs that name this computer as their
-/// proxy get the internet through Captun without joining a network it
-/// shares, under the rules, outbounds and limits of the devices that do.
-/// Off by default.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProxyConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// The port it listens on, for both kinds of proxy.
-    #[serde(default = "default_proxy_port")]
-    pub port: u16,
-    /// Other devices on this computer's networks may use it. Without this,
-    /// only programs on this computer can.
-    #[serde(default = "yes")]
-    pub other_devices: bool,
-    /// It answers as a SOCKS5 proxy.
-    #[serde(default = "yes")]
-    pub socks5: bool,
-    /// It answers as an HTTP proxy.
-    #[serde(default = "yes")]
-    pub http: bool,
-    /// The name to give, along with `password`. Neither: nothing is asked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<Secret>,
-}
-
-impl Default for ProxyConfig {
-    fn default() -> Self {
-        Self { enabled: false, port: DEFAULT_PROXY_PORT, other_devices: true, socks5: true, http: true, username: None, password: None }
-    }
-}
-
-impl ProxyConfig {
-    /// The name and password it asks for, when it asks.
-    pub fn login(&self) -> Option<(&str, &str)> {
-        Some((self.username.as_deref()?, self.password.as_ref()?.expose()))
-    }
-}
-
-fn default_proxy_port() -> u16 {
-    DEFAULT_PROXY_PORT
 }
 
 fn yes() -> bool {

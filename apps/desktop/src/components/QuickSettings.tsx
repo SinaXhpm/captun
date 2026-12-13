@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { CircleAlert, CircleCheck, CircleX, Copy, Eye, EyeOff, Globe, Info, QrCode, RefreshCw, Settings2, Wifi } from "lucide-react";
 import { WifiQrDialog } from "./WifiQr";
 import { useNav } from "../nav";
@@ -11,21 +11,30 @@ import { Card, Field, Toggle } from "./Form";
 import { useToast } from "./Toast";
 
 /**
- * The settings people change most, under Home's big button: the Wi-Fi's name
- * and password, and the way devices go out. The rest stays on its own page.
+ * The settings people change most, under Home's big button, as two cards of
+ * one shape: the way of sharing picked (`children`: the Wi-Fi's name and
+ * password, the phone, the cable's adapter), and the way devices go out. The
+ * rest stays on its own page.
  */
-export function QuickSettings({ wifi, onMoreWifi }: { wifi: boolean; onMoreWifi?: () => void }) {
+export function QuickSettings({ children }: { children?: ReactNode }) {
+  const { config } = useServiceCore();
+  if (!config) return null;
+  return (
+    <div className="quick">
+      {children}
+      <InternetQuick config={config} />
+    </div>
+  );
+}
+
+/** Home's Wi-Fi card: the hotspot's name and password. */
+export function WifiCard({ onMore }: { onMore?: () => void }) {
   const { config } = useServiceCore();
   const on = useServiceStatus()?.hotspot.state === "running";
   if (!config) return null;
   const pass = config.hotspot.passphrase ?? "";
-  return (
-    <div className="quick">
-      {/* Saved elsewhere (the dialog), the fields start over from what was saved. */}
-      {wifi && <WifiQuick key={`${config.hotspot.ssid}\u0000${pass}`} config={config} on={on} onMore={onMoreWifi} />}
-      <InternetQuick config={config} />
-    </div>
-  );
+  // Saved elsewhere (the dialog), the fields start over from what was saved.
+  return <WifiQuick key={`${config.hotspot.ssid}\u0000${pass}`} config={config} on={on} onMore={onMore} />;
 }
 
 /** The hotspot's name and password, editable in place. */
@@ -132,7 +141,7 @@ function WifiQuick({ config, on, onMore }: { config: Config; on: boolean; onMore
 }
 
 /** The way to a card's other settings, the same on every card. */
-function MoreLink({ onClick, label }: { onClick: () => void; label: string }) {
+export function MoreLink({ onClick, label }: { onClick: () => void; label: string }) {
   return (
     <button className="link-button" onClick={onClick} title={label}>
       <Settings2 size={13} aria-hidden="true" /> More

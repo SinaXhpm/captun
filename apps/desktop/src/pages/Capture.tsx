@@ -40,7 +40,7 @@ const RESULT_CHOICES: { id: ResultFilter; label: string }[] = [
 const NAME_FROM: Record<NameSource, string> = {
   tls: "from its HTTPS opening",
   http: "from its web request",
-  proxy: "given to Captun's proxy",
+  proxy: "asked for by name (phone on USB)",
   lookup: "looked up by the device just before",
 };
 

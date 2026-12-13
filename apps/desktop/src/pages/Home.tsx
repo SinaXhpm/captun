@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { ChevronRight, Users } from "lucide-react";
+import { Cable, ChevronRight, Usb, Users, WifiOff } from "lucide-react";
+import { Card } from "../components/Form";
 import { PowerButton } from "../components/PowerButton";
 import { QuickSettings } from "../components/QuickSettings";
 import { useNav } from "../nav";
@@ -16,13 +17,13 @@ type ModeId = "wifi" | "usb" | "cable";
 let lastMode: ModeId | null = null;
 
 /**
- * The first screen, kept simple: the big wheel at the top that starts or
- * stops sharing, the way to share (Wi-Fi hotspot, USB to phone or a network
- * cable), one line
- * about the devices, and under it the settings people change most (the
- * Wi-Fi name and password, the way devices go out). Everything else about
- * the devices (each one's outbound, allowing or blocking) is on the Devices
- * and Outbound pages.
+ * The first screen, laid out to fill the window without scrolling: the ways
+ * to share (Wi-Fi hotspot, USB to phone, network cable) as tabs across the
+ * top, the big wheel that starts or stops the one picked with what it is
+ * doing beside it, then two cards of one shape: that way's own settings (the
+ * Wi-Fi name and password, the phone, the cable's adapter) and the way
+ * devices go out. Everything else about the devices (each one's outbound,
+ * allowing or blocking) is on the Devices and Outbound pages.
  */
 export function Home() {
   const support = useHotspotSupport();
@@ -47,14 +48,30 @@ export function Home() {
             ? "cable"
             : "usb";
   const mode = chosen ?? preferred;
+  const modes = [wifi, usb, cable];
   const current = mode === "wifi" ? wifi : mode === "usb" ? usb : cable;
   const choose = (id: ModeId) => {
     lastMode = id;
     setChosen(id);
   };
+  const card = mode === "wifi" && wifi.phase === "unavailable" ? <OtherWays onPick={choose} /> : current.card;
 
   return (
     <div className="home">
+      <div className="mode-switch" role="radiogroup" aria-label="Share over">
+        {modes.map((m) => (
+          <button key={m.id} role="radio" aria-checked={mode === m.id} className="mode" title={m.hint} onClick={() => choose(m.id)}>
+            <m.icon size={18} aria-hidden="true" />
+            <span className="mode-text">
+              <span className="mode-label">
+                {m.label}
+                {m.active && <span className="mode-on" aria-label="on" />}
+              </span>
+              <span className="mode-hint">{m.hint}</span>
+            </span>
+          </button>
+        ))}
+      </div>
       <section className="hero" aria-label="Sharing">
         <PowerButton phase={current.phase} label={current.action?.label ?? "Wait"} title={current.action?.hint} onClick={current.action?.run} />
         <div className="hero-text">
@@ -62,25 +79,37 @@ export function Home() {
             {current.status}
           </h2>
           {current.detail && <div className="hero-detail">{current.detail}</div>}
-          <div className="hero-actions">
-            {current.links && <div className="hero-links">{current.links}</div>}
-            <div className="mode-switch" role="radiogroup" aria-label="Share over">
-              {[wifi, usb, cable].map((m) => (
-                <button key={m.id} role="radio" aria-checked={mode === m.id} className="mode" onClick={() => choose(m.id)}>
-                  <m.icon size={14} aria-hidden="true" />
-                  {m.label}
-                  {m.active && <span className="mode-on" aria-label="on" />}
-                </button>
-              ))}
-            </div>
-          </div>
+          <DevicesLine sharing={modes.some((m) => m.phase === "on")} />
+          {current.links && <div className="hero-links">{current.links}</div>}
         </div>
       </section>
-      <DevicesLine sharing={wifi.phase === "on" || usb.phase === "on" || cable.phase === "on"} />
-      <QuickSettings wifi={mode === "wifi" && wifi.phase !== "unavailable"} onMoreWifi={wifi.settings} />
+      <QuickSettings>{card}</QuickSettings>
       {wifi.overlay}
       {usb.overlay}
     </div>
+  );
+}
+
+/** Where the Wi-Fi card goes on a computer that cannot host a hotspot: the other ways. */
+function OtherWays({ onPick }: { onPick: (id: ModeId) => void }) {
+  return (
+    <Card
+      title={
+        <span className="title-with-icon">
+          <WifiOff size={15} aria-hidden="true" /> Wi-Fi
+        </span>
+      }
+    >
+      <p className="quick-text">This computer cannot host a Wi-Fi hotspot. Share its internet another way:</p>
+      <div className="quick-buttons">
+        <button className="button" onClick={() => onPick("usb")}>
+          <Usb size={14} aria-hidden="true" /> USB to phone
+        </button>
+        <button className="button" onClick={() => onPick("cable")}>
+          <Cable size={14} aria-hidden="true" /> Network cable
+        </button>
+      </div>
+    </Card>
   );
 }
 
@@ -93,7 +122,7 @@ function DevicesLine({ sharing }: { sharing: boolean }) {
   if (!sharing && online.length === 0) return null;
   return (
     <div className="home-devices" aria-live="polite">
-      <Users size={15} aria-hidden="true" />
+      <Users size={14} aria-hidden="true" />
       <span>
         {online.length === 0
           ? "No devices yet"

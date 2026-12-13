@@ -1,6 +1,5 @@
 //! Windows Firewall and what Captun lets other devices on this computer's
-//! networks reach: its web version, where the native app runs it for them,
-//! and its proxy server.
+//! networks reach: its web version, where the native app runs it for them.
 //!
 //! Windows refuses a program's visitors until a rule lets them in. For one
 //! that listens without a rule it asks the user the first time, refuses its
@@ -10,7 +9,8 @@
 //! this computer's own networks (never from across a router), for as long
 //! as its setting is on. The rule is lifted when the returned [`Firewall`]
 //! is dropped, and a rule a run that stopped abruptly left behind is lifted
-//! by [`clear_leftovers`].
+//! by [`clear_leftovers`], as are the rules an older Captun made for what it
+//! no longer has ([`RETIRED`]).
 //!
 //! Elsewhere there is nothing of Captun's to open: Linux firewalls are the
 //! user's to set, and macOS asks about the program itself.
@@ -22,19 +22,21 @@ use std::path::{Path, PathBuf};
 pub enum DoorKind {
     /// Captun's pages in a browser, served by `captun-web`.
     WebVersion,
-    /// The proxy server, which the service itself runs.
-    ProxyServer,
 }
 
+/// The rules' groups an older Captun made for programs it no longer runs:
+/// its proxy server (until 2026-11), which left Captun.
+#[cfg_attr(not(windows), allow(dead_code))]
+const RETIRED: [&str; 1] = ["Captun proxy server"];
+
 impl DoorKind {
-    pub const ALL: [Self; 2] = [Self::WebVersion, Self::ProxyServer];
+    pub const ALL: [Self; 1] = [Self::WebVersion];
 
     /// The rule's name, and its group, by which a leftover is found.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn rule(self) -> &'static str {
         match self {
             Self::WebVersion => "Captun web version",
-            Self::ProxyServer => "Captun proxy server",
         }
     }
 
@@ -45,9 +47,6 @@ impl DoorKind {
             Self::WebVersion => {
                 "Lets other devices on the networks of this computer open Captun in a browser. Removed when that is turned off or Captun stops."
             }
-            Self::ProxyServer => {
-                "Lets other devices on the networks of this computer use Captun as their proxy. Removed when that is turned off or Captun stops."
-            }
         }
     }
 
@@ -55,7 +54,6 @@ impl DoorKind {
     pub fn what(self) -> &'static str {
         match self {
             Self::WebVersion => "the web version",
-            Self::ProxyServer => "the proxy server",
         }
     }
 }
@@ -89,7 +87,7 @@ impl Firewall {
 impl Drop for Firewall {
     fn drop(&mut self) {
         #[cfg(windows)]
-        if let Err(e) = run(&close_script(self.door.kind), None) {
+        if let Err(e) = run(&close_script(self.door.kind.rule()), None) {
             tracing::warn!("closing the firewall to {} failed: {e}", self.door.kind.what());
         }
     }
@@ -102,12 +100,19 @@ pub fn open(door: &Door) -> Result<Firewall, String> {
     Ok(Firewall { door: door.clone() })
 }
 
-/// Lifts the rules a previous run could not lift itself. Blocking.
+/// Lifts the rules a previous run could not lift itself, and those an older
+/// Captun made for what it no longer has ([`RETIRED`]). Blocking.
 pub fn clear_leftovers() {
     #[cfg(windows)]
     for kind in DoorKind::ALL {
-        if let Err(e) = run(&close_script(kind), None) {
+        if let Err(e) = run(&close_script(kind.rule()), None) {
             tracing::warn!("cannot check the firewall for an old rule for {}: {e}", kind.what());
+        }
+    }
+    #[cfg(windows)]
+    for rule in RETIRED {
+        if let Err(e) = run(&close_script(rule), None) {
+            tracing::warn!("cannot check the firewall for an old rule '{rule}': {e}");
         }
     }
 }
@@ -131,12 +136,11 @@ fn open_script(kind: DoorKind, port: u16) -> String {
     )
 }
 
-/// Lifts every rule of `kind`. Removing none is not a failure (PowerShell
+/// Lifts every rule of the group `rule`. Removing none is not a failure (PowerShell
 /// ends with an error code when nothing matched, which a start with no
 /// leftover always is): it only fails when a rule is still there afterwards.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn close_script(kind: DoorKind) -> String {
-    let rule = kind.rule();
+fn close_script(rule: &str) -> String {
     format!(
         "Remove-NetFirewallRule -Group '{rule}' -ErrorAction SilentlyContinue; \
          if (Get-NetFirewallRule -Group '{rule}' -ErrorAction SilentlyContinue) {{ Write-Output 'the rule is still there'; exit 1 }}; \
@@ -196,7 +200,7 @@ mod tests {
         assert!(script.contains("-RemoteAddress LocalSubnet"), "never from across a router: {script}");
         assert!(script.contains("-ErrorAction Stop"), "a rule that could not be made is an error: {script}");
         // Closing: nothing to remove is fine, a rule left behind is not.
-        let close = close_script(DoorKind::WebVersion);
+        let close = close_script(DoorKind::WebVersion.rule());
         assert!(close.starts_with("Remove-NetFirewallRule -Group 'Captun web version' -ErrorAction SilentlyContinue; "), "{close}");
         assert!(close.contains("if (Get-NetFirewallRule -Group 'Captun web version' -ErrorAction SilentlyContinue) { Write-Output 'the rule is still there'; exit 1 }"), "{close}");
         assert!(close.ends_with("; exit 0"), "{close}");
@@ -204,17 +208,9 @@ mod tests {
     }
 
     #[test]
-    fn each_program_has_a_rule_of_its_own() {
-        let proxy = open_script(DoorKind::ProxyServer, 7374);
-        assert!(proxy.starts_with("Remove-NetFirewallRule -Group 'Captun proxy server'"), "{proxy}");
-        assert!(proxy.contains("-DisplayName 'Captun proxy server' -Group 'Captun proxy server'"), "{proxy}");
-        assert!(proxy.contains("-Protocol TCP -LocalPort 7374 -RemoteAddress LocalSubnet"), "{proxy}");
-        // Opening or closing one never touches the other's.
-        assert!(!proxy.contains("web version"), "{proxy}");
-        assert!(!close_script(DoorKind::ProxyServer).contains("web version"));
-        assert!(!close_script(DoorKind::WebVersion).contains("proxy server"));
+    fn the_scripts_quote_only_what_is_ours() {
         for kind in DoorKind::ALL {
-            let (open, close) = (open_script(kind, 1), close_script(kind));
+            let (open, close) = (open_script(kind, 1), close_script(kind.rule()));
             // The program's path is never part of the script, so no folder
             // name can end a quoted string in it. Every quote in it is one
             // of ours, and none of the words in it brings one.
@@ -223,6 +219,19 @@ mod tests {
             assert!(!kind.rule().contains('\'') && !kind.description().contains('\''), "{kind:?}");
             assert!(open.contains("$env:CAPTUN_DOOR_PROGRAM"), "{open}");
         }
+    }
+
+    /// An older Captun's proxy server rule is lifted with the leftovers,
+    /// and never mistaken for the web version's.
+    #[test]
+    fn the_rules_of_what_captun_no_longer_has_are_lifted() {
+        for rule in RETIRED {
+            let close = close_script(rule);
+            assert!(close.starts_with(&format!("Remove-NetFirewallRule -Group '{rule}' -ErrorAction SilentlyContinue; ")), "{close}");
+            assert!(!rule.contains('\''), "{rule}");
+            assert!(DoorKind::ALL.iter().all(|kind| kind.rule() != rule), "{rule} is still in use");
+        }
+        assert_eq!(RETIRED, ["Captun proxy server"]);
     }
 
     #[test]

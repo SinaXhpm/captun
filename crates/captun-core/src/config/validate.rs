@@ -1,7 +1,7 @@
 use std::{collections::HashSet, net::IpAddr, path::Path};
 
 use super::{
-    CONFIG_VERSION, Config, ConfigError, DnsProtocol, MAX_CLIENT_LIMIT, MIN_PROXY_PORT, MIN_WEB_PORT, Quota, RateLimit, RuleAction,
+    CONFIG_VERSION, Config, ConfigError, DnsProtocol, MAX_CLIENT_LIMIT, MIN_WEB_PORT, Quota, RateLimit, RuleAction,
 };
 use crate::{
     EgressId, EgressKind, UdpPolicy,
@@ -439,31 +439,6 @@ impl Config {
             errors.push(format!("the web version's port must be {MIN_WEB_PORT} or higher"));
         } else if (self.web.enabled || self.web.devices) && self.dns.enabled && self.web.port == self.dns.port {
             errors.push(format!("the web version's port {} is the one DNS answers on", self.web.port));
-        }
-        let proxy = &self.proxy;
-        if proxy.port < MIN_PROXY_PORT {
-            errors.push(format!("the proxy server's port must be {MIN_PROXY_PORT} or higher"));
-        } else if proxy.enabled && self.dns.enabled && proxy.port == self.dns.port {
-            errors.push(format!("the proxy server's port {} is the one DNS answers on", proxy.port));
-        } else if proxy.enabled && (self.web.enabled || self.web.devices) && proxy.port == self.web.port {
-            errors.push(format!("the proxy server's port {} is the web version's", proxy.port));
-        }
-        if proxy.enabled && !proxy.socks5 && !proxy.http {
-            errors.push("the proxy server must answer as SOCKS5, as HTTP, or as both".into());
-        }
-        match (&proxy.username, &proxy.password) {
-            (None, None) => {}
-            (Some(username), Some(password)) => {
-                // What both kinds of proxy can carry: SOCKS5 up to 255 bytes
-                // each, HTTP a name without a colon.
-                if username.is_empty() || username.len() > 255 || username.contains(':') || username.chars().any(char::is_control) {
-                    errors.push("the proxy server's name must be 1-255 bytes, without a colon".into());
-                }
-                if password.is_empty() || password.expose().len() > 255 || password.expose().chars().any(char::is_control) {
-                    errors.push("the proxy server's password must be 1-255 bytes".into());
-                }
-            }
-            _ => errors.push("the proxy server needs both a name and a password, or neither".into()),
         }
 
         if errors.is_empty() { Ok(()) } else { Err(ConfigError::Invalid(errors)) }

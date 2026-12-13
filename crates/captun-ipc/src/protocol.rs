@@ -308,9 +308,6 @@ pub struct ServiceStatus {
     /// native app runs it for them (`web.enabled`).
     #[serde(default)]
     pub web_access: WebAccessStatus,
-    /// How the proxy server stands (`proxy.enabled`).
-    #[serde(default)]
-    pub proxy: ProxyStatus,
     /// Who keeps the settings: the app that started this service, or the
     /// service itself. The app asks before it hands its own over.
     #[serde(default)]
@@ -339,55 +336,6 @@ pub enum SettingsHome {
     /// given for its own, and only then turns on what they say comes up
     /// with it.
     ServiceEmpty,
-}
-
-/// How the proxy server stands, and where other devices find it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyStatus {
-    pub state: ProxyState,
-    /// The port it listens on, or is to, unless it is turned off.
-    #[serde(default)]
-    pub port: Option<u16>,
-    /// Why it is not running.
-    #[serde(default)]
-    pub error: Option<String>,
-    /// This computer's addresses on its networks, the likeliest first: what
-    /// another device enters as the proxy. Empty while only programs on
-    /// this computer may use it.
-    #[serde(default)]
-    pub addresses: Vec<ProxyAddress>,
-    /// How many devices used it in the last few minutes.
-    #[serde(default)]
-    pub devices: usize,
-    /// New connections were turned away in the last minute because it had as
-    /// many as it takes at once.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub full: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProxyState {
-    /// The setting is off.
-    #[default]
-    Off,
-    /// It is being started: the firewall is being opened for it.
-    Starting,
-    /// It answers on its port.
-    Running,
-    /// It could not be started; tried again now and then.
-    Failed,
-}
-
-/// One address of this computer another device can enter as its proxy.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyAddress {
-    pub address: IpAddr,
-    /// The network adapter it is on, by the name the system shows.
-    pub adapter: String,
-    pub kind: InterfaceKind,
-    /// On the adapter this computer's own internet comes through.
-    pub main: bool,
 }
 
 /// How the way in to Captun's web version stands for other devices on this
@@ -590,10 +538,6 @@ pub struct ClientView {
     /// admin; HTTPS inspection records them too).
     #[serde(default)]
     pub capture: bool,
-    /// It reaches Captun through the proxy server (`proxy.enabled`), now or
-    /// when it was last seen, rather than on a network Captun shares.
-    #[serde(default)]
-    pub via_proxy: bool,
     /// Locally administered MAC, i.e. a phone's per-network random address.
     pub randomized_mac: bool,
     pub first_seen_ms: u64,
@@ -1266,7 +1210,6 @@ mod tests {
             routing: RoutingStatus::default(),
             local_access: LocalAccessStatus::default(),
             web_access: open,
-            proxy: ProxyStatus::default(),
             settings: SettingsHome::Service,
             settings_notice: None,
         });
@@ -1280,38 +1223,6 @@ mod tests {
         assert_eq!(back.web_access, WebAccessStatus::default());
         assert_eq!(back.settings, SettingsHome::App);
         assert_eq!(serde_json::to_string(&SettingsHome::ServiceEmpty).unwrap(), r#""service_empty""#);
-    }
-
-    #[test]
-    fn the_proxy_servers_standing_keeps_its_json_shape() {
-        // As types.ts reads it.
-        assert_eq!(
-            serde_json::to_string(&ProxyStatus::default()).unwrap(),
-            r#"{"state":"off","port":null,"error":null,"addresses":[],"devices":0}"#
-        );
-        let running = ProxyStatus {
-            state: ProxyState::Running,
-            port: Some(7374),
-            error: None,
-            addresses: vec![ProxyAddress {
-                address: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
-                adapter: "Wi-Fi".into(),
-                kind: InterfaceKind::Wifi,
-                main: true,
-            }],
-            devices: 2,
-            full: false,
-        };
-        assert_eq!(
-            serde_json::to_string(&running).unwrap(),
-            r#"{"state":"running","port":7374,"error":null,"addresses":[{"address":"192.168.1.5","adapter":"Wi-Fi","kind":"wifi","main":true}],"devices":2}"#
-        );
-        for (state, word) in [(ProxyState::Starting, "starting"), (ProxyState::Failed, "failed")] {
-            assert_eq!(serde_json::to_string(&state).unwrap(), format!(r#""{word}""#));
-        }
-        // A service from before there was a proxy server says nothing of it.
-        let back: ProxyStatus = serde_json::from_str(r#"{"state":"off"}"#).unwrap();
-        assert_eq!(back, ProxyStatus::default());
     }
 
     #[test]

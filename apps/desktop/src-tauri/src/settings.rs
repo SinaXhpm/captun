@@ -117,7 +117,15 @@ impl Settings {
     fn open(&self, sealed: &[u8]) -> Result<Config, String> {
         let text = self.sealer.open(sealed).map_err(|e| e.to_string())?;
         let text = std::str::from_utf8(&text).map_err(|_| "the settings are damaged".to_owned())?;
-        Config::from_toml(text).map_err(|e| format!("the settings are damaged: {e}"))
+        // Settings this version does not know are left out, not the file set
+        // aside: an older Captun's proxy server (until 2026-11), a newer
+        // version's. Everything else in it still holds, and the next save
+        // drops them.
+        let loaded = Config::from_toml_lenient(text).map_err(|e| format!("the settings are damaged: {e}"))?;
+        if !loaded.ignored.is_empty() {
+            tracing::warn!("the saved settings hold some this version does not know; left out: {}", loaded.ignored.join(", "));
+        }
+        Ok(loaded.config)
     }
 
 }
@@ -479,6 +487,24 @@ mod tests {
         assert!(matches!(settings.load(), Loaded::Unreadable(_)));
         assert!(!file.exists());
         assert_eq!(fs::read(profile.join(SET_ASIDE_NAME)).unwrap(), b"CAPTUN\x01not really a blob");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Settings saved while Captun had a proxy server hold a `[proxy]`
+    /// section. They open, without it, and nothing is set aside.
+    #[test]
+    fn settings_with_what_this_version_does_not_know_still_open() {
+        let dir = temp_dir("unknown");
+        let profile = dir.join("profile");
+        let settings = Settings::at(None, &profile);
+        let text = format!("{}\n[proxy]\nenabled = true\nport = 1080\nusername = \"sara\"\npassword = \"open sesame\"\n", sample().to_toml().unwrap());
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(FILE_NAME), settings.sealer.seal(text.as_bytes()).unwrap()).unwrap();
+        match settings.load() {
+            Loaded::Saved(config) => assert_eq!(*config, sample()),
+            other => panic!("expected saved settings, got {other:?}"),
+        }
+        assert!(!profile.join(SET_ASIDE_NAME).exists());
         let _ = fs::remove_dir_all(dir);
     }
 

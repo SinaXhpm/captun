@@ -207,20 +207,6 @@ export interface WebConfig {
   devices: boolean;
 }
 
-/** The proxy server: devices and apps that name this computer as their proxy. */
-export interface ProxyConfig {
-  enabled: boolean;
-  /** The port it listens on, for both kinds of proxy. */
-  port: number;
-  /** Other devices on this computer's networks may use it; else only programs on this computer. */
-  other_devices: boolean;
-  socks5: boolean;
-  http: boolean;
-  /** The name and password it asks for; both or neither. */
-  username?: string;
-  password?: string;
-}
-
 export type UdpPolicy = "native" | "block" | { via: EgressId };
 
 export type EgressType = "direct" | "socks5" | "http" | "xray" | "block";
@@ -303,8 +289,6 @@ export interface Config {
   tls_inspection: TlsInspectionConfig;
   portal: PortalConfig;
   web: WebConfig;
-  /** Absent in settings saved before there was a proxy server. */
-  proxy?: ProxyConfig;
   egress: EgressConfig[];
   group?: GroupConfig[];
   client?: ClientProfile[];
@@ -370,8 +354,6 @@ export interface ServiceStatus {
   local_access: LocalAccessStatus;
   /** Whether the firewall lets other devices in to the web version the native app runs. */
   web_access?: WebAccessStatus;
-  /** How the proxy server stands; absent from a service older than it. */
-  proxy?: ProxyStatus;
   /** Who keeps the settings: the app that started the service, or the service itself. */
   settings?: "app" | "service" | "service_empty";
   /** About the settings the service read as it started: a file it could not
@@ -380,31 +362,6 @@ export interface ServiceStatus {
   settings_notice?: string | null;
   /** Each outbound's last health check. */
   egress_health?: EgressHealth[];
-}
-
-export type ProxyState = "off" | "starting" | "running" | "failed";
-
-/** How the proxy server stands, and where other devices find it. */
-export interface ProxyStatus {
-  state: ProxyState;
-  port: number | null;
-  /** Why it is not running. */
-  error: string | null;
-  /** This computer's addresses another device enters as its proxy, the likeliest first. */
-  addresses: ProxyAddress[];
-  /** How many devices used it in the last few minutes. */
-  devices: number;
-  /** New connections were turned away in the last minute: it had as many as it takes. */
-  full?: boolean;
-}
-
-export interface ProxyAddress {
-  address: string;
-  /** The adapter it is on, by the name the system shows. */
-  adapter: string;
-  kind: InterfaceKind;
-  /** On the adapter this computer's own internet comes through. */
-  main: boolean;
 }
 
 export type WebAccessState = "off" | "opening" | "open" | "failed";
@@ -524,8 +481,6 @@ export interface ClientView {
   tls_consented: boolean;
   /** Its connections are recorded for the Capture page (HTTPS inspection records them too). */
   capture?: boolean;
-  /** It reaches Captun through the proxy server rather than on a network Captun shares. */
-  via_proxy?: boolean;
   randomized_mac: boolean;
   first_seen_ms: number;
   last_seen_ms: number;

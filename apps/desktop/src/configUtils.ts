@@ -224,6 +224,11 @@ export function adapterDetails(i: InterfaceInfo): string {
     .join(" · ");
 }
 
+/** Adapters cable sharing may use: never the one this computer's own internet comes in on. */
+export function cableAdapters(list: InterfaceInfo[] | null): InterfaceInfo[] {
+  return sortAdapters((list ?? []).filter((a) => !a.is_hotspot && !a.default_route && a.kind !== "loopback" && a.kind !== "virtual"));
+}
+
 export function sameAdapter(a: string | null | undefined, b: string | null | undefined): boolean {
   return !!a && !!b && a.toLowerCase() === b.toLowerCase();
 }

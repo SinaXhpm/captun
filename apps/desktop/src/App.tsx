@@ -9,7 +9,6 @@ import {
   Route,
   Settings as SettingsIcon,
   Users,
-  Waypoints,
   type LucideProps,
 } from "lucide-react";
 import { Alerts } from "./alerts";
@@ -25,7 +24,6 @@ import { Clients } from "./pages/Clients";
 import { Dns } from "./pages/Dns";
 import { Egresses } from "./pages/Egresses";
 import { Home } from "./pages/Home";
-import { Proxy } from "./pages/Proxy";
 import { Rules } from "./pages/Rules";
 import { Usage } from "./pages/Usage";
 import { Settings } from "./pages/Settings";
@@ -43,7 +41,6 @@ const MAIN: Page[] = [
   { id: "clients", label: "Devices", icon: Users, view: Clients },
   { id: "usage", label: "Usage", icon: BarChart3, view: Usage },
   { id: "egresses", label: "Outbound", icon: Route, view: Egresses },
-  { id: "proxy", label: "Proxy", icon: Waypoints, view: Proxy },
   { id: "capture", label: "Capture", icon: Radar, view: Capture },
 ];
 
@@ -140,11 +137,7 @@ export function App() {
   // line change often: the page then redraws only for what it reads itself
   // (a page that never shows the status skips its polls, see service.tsx).
   const view = useMemo(() => <View />, [View]);
-  const sharing =
-    status?.hotspot.state === "running" ||
-    !!status?.tether.reverse ||
-    (status?.access_network.running ?? false) ||
-    status?.proxy?.state === "running";
+  const sharing = status?.hotspot.state === "running" || !!status?.tether.reverse || (status?.access_network.running ?? false);
   const online = clients.filter((c) => c.online).length;
 
   return (

@@ -11,6 +11,7 @@ mod egress_health;
 mod engine_glue;
 mod env;
 mod hub;
+mod inbound_names;
 mod ipc_server;
 mod lists;
 mod local_access;
@@ -20,7 +21,6 @@ mod monitor;
 mod names;
 mod paths;
 mod pcap;
-mod proxy;
 mod tether;
 mod traffic;
 mod usage;
@@ -244,7 +244,8 @@ async fn serve(args: Args, mut service: Option<SystemService>) -> anyhow::Result
     );
     // Only now, as the one service running: a run that stopped abruptly may
     // have left device rules behind, and the firewall open to the web
-    // version or the proxy server. Before any are put in, which reuse names.
+    // version (or, from an older Captun, to its proxy server). Before any
+    // are put in, which reuse names.
     let _ = tokio::join!(
         tokio::task::spawn_blocking(captun_platform::reach::clear_leftovers),
         tokio::task::spawn_blocking(captun_platform::listen_firewall::clear_leftovers),

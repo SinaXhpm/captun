@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { type AlertPrefs, loadAlertPrefs, saveAlertPrefs } from "../alerts";
 import { Cable, CircleAlert, CircleCheck, Eye, EyeOff, Info, Pencil, Plus, QrCode as QrIcon, ShieldAlert, Trash2 } from "lucide-react";
-import { adapterDetails, egressLabel, egressName, groupReferences, sameAdapter, sortAdapters, usableEgresses } from "../configUtils";
+import { adapterDetails, cableAdapters, egressLabel, egressName, groupReferences, sameAdapter, usableEgresses } from "../configUtils";
 import { api, errorMessage, isWeb, onWebAccess, web } from "../api";
 import { AddressChip } from "../components/AddressChip";
 import { QuotaRows, SpeedRows, describeAmount, describeQuota, formToQuota, formToSpeed, quotaToForm, speedToForm } from "../components/Limits";
@@ -931,10 +931,7 @@ function AccessNetworkSection({ config }: { config: Config }) {
   const { adapters } = useAdapters();
   const [busy, setBusy] = useState(false);
 
-  // Never offer the adapter this computer's own internet comes in on.
-  const candidates = sortAdapters(
-    (adapters ?? []).filter((a) => !a.is_hotspot && !a.default_route && a.kind !== "loopback" && a.kind !== "virtual"),
-  );
+  const candidates = cableAdapters(adapters);
   const prefixNum = optNumber(prefix);
   const leaseNum = optNumber(lease);
   const error = !isIpv4(gateway)

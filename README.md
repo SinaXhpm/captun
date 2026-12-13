@@ -81,16 +81,6 @@ your phone's included.
       <p align="center"><b>On your phone</b>: scan the code, sign in</p>
     </td>
   </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/proxy.png" alt="The Proxy page: a switch to let devices and apps use Captun as their proxy, who can use it, the port, the kinds of proxy (SOCKS5 and HTTP) and an optional name and password">
-      <p align="center"><b>Proxy server</b>: one switch, without joining the hotspot</p>
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/proxy-running.png" alt="The Proxy page while it runs: this computer's addresses and the port to enter on a device, the kind of proxy, the sign-in, and the device that is using it">
-      <p align="center"><b>On the device</b>: enter this address and port</p>
-    </td>
-  </tr>
 </table>
 
 <sub>The screenshots show made-up devices and addresses.</sub>
@@ -103,9 +93,6 @@ your phone's included.
 - **Give a phone internet over USB.** No mobile data, no Wi-Fi? Plug the
   Android phone into your computer and it goes online through it (reverse
   tethering).
-- **Use it without joining the hotspot.** Turn on the proxy server and enter
-  this computer's address as the proxy on a phone, a laptop or in a single
-  app: it goes online through Captun, under the same rules and outbounds.
 - **Run a hotspot with your own rules.** Block ads and trackers for every
   device, keep some websites off-limits, or send only certain websites
   through a proxy.
@@ -125,15 +112,6 @@ your phone's included.
 - **USB to phone (reverse tethering)** for Android: no root, no app on the
   phone; Captun has adb built in. Captun only *gives* internet and never uses
   the phone's.
-- **Proxy server:** a device on your network, or a single app, goes online
-  through Captun by naming this computer as its HTTP or SOCKS5 proxy (one
-  port for both), without joining the hotspot. It is a device like any
-  other: it shows up in the device list and gets its own rules, outbound,
-  limits and allowance, and the names it asks for go through Captun's DNS
-  and blocklist. Off until you turn it on (**Proxy**), with a name and
-  password if you like; it answers only devices on your own networks, or
-  only this computer if you choose that. It carries websites and apps
-  (TCP), not calls and games that need UDP.
 - **Device list:** every connected device, with its maker and kind (phone,
   laptop, TV…), its traffic, approval, blocking and a device limit. Pause a
   device's internet for 15 minutes, an hour or until morning, or give it
@@ -345,6 +323,32 @@ list of hardware address prefixes (MA-L).
 
 Captun is released under the [MIT License](LICENSE). The third-party software
 listed above keeps its own license.
+
+## Also by the developer
+
+### Echoes — 23 network and developer tools in one app
+
+<a href="https://echoes.sinaxhpm.com"><img src="docs/also/echoes.webp" width="720" alt="Echoes: the Doctor checking a site step by step (DNS, connection, TLS, HTTPS), next to the list of tools"></a>
+
+A Doctor that says in one sentence why a site won't open, plus ping,
+traceroute, a speed test, a port scanner, DNS, cURL, SSH and file sharing with
+any browser. Free and open source for Windows, macOS, Linux, Android, iPhone
+and iPad.
+
+[Website](https://echoes.sinaxhpm.com) · [GitHub](https://github.com/SinaXhpm/Echoes) ·
+[Download](https://github.com/SinaXhpm/Echoes/releases/latest)
+
+### Submarine — SSH, SFTP, FTP, RDP, VNC and Telnet in one app
+
+<a href="https://submarine.sinaxhpm.com"><img src="docs/also/submarine.webp" width="720" alt="Submarine: an SSH terminal and the two-pane SFTP browser in one server tab"></a>
+
+A tab set for each server: terminal, files, port forwarding, a two-way folder
+mirror, Docker, and an AI assistant with your own key. Everything is encrypted
+on your device, with optional sync. Free and open source for Windows, macOS,
+Linux and Android.
+
+[Website](https://submarine.sinaxhpm.com) · [GitHub](https://github.com/SinaXhpm/Submarine) ·
+[Download](https://github.com/SinaXhpm/Submarine/releases/latest)
 
 ---
 

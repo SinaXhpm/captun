@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Eye, EyeOff, Info, Play, RefreshCw, Wifi, WifiOff } from "lucide-react";
 import { api, errorMessage } from "../api";
 import { Field, Toggle } from "../components/Form";
+import { WifiCard } from "../components/QuickSettings";
 import { Modal } from "../components/Modal";
 import { generatePassphrase } from "../passphrase";
 import { useServiceCore, useServiceStatus } from "../service";
@@ -148,13 +149,16 @@ export function useHotspot(support: HotspotSupport | null): ShareMode {
     />
   ) : null;
 
+  const settings = busy ? undefined : () => setEditing(true);
   const base = {
     id: "wifi" as const,
     label: "Wi-Fi hotspot",
+    hint: "Phones and laptops join",
     icon: Wifi,
     active: on || busy,
     overlay,
-    settings: busy ? undefined : () => setEditing(true),
+    settings,
+    card: <WifiCard onMore={settings} />,
   };
 
   if (unavailable) {

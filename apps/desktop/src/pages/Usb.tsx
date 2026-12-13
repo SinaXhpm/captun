@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { CircleHelp, Info, Usb } from "lucide-react";
+import { Info, Smartphone, Usb } from "lucide-react";
 import { api, errorMessage } from "../api";
+import { Card, Field } from "../components/Form";
 import { Modal } from "../components/Modal";
 import { useToast } from "../components/Toast";
 import { useInterval } from "../hooks";
@@ -62,7 +63,6 @@ export function useUsb(): ShareMode {
   const [phase, setPhase] = useState<Phase | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [caution, setCaution] = useState<string | null>(null);
-  const [help, setHelp] = useState(false);
   const session = status?.tether.reverse ?? null;
 
   const scan = useCallback(async () => {
@@ -135,35 +135,19 @@ export function useUsb(): ShareMode {
           <p className="caution-text">{caution}</p>
         </Modal>
       )}
-      {help && (
-        <Modal
-          title="Share with a phone over USB"
-          onClose={() => setHelp(false)}
-          footer={
-            <button className="button button-primary" onClick={() => setHelp(false)}>
-              OK
-            </button>
-          }
-        >
-          <ol className="steps">
-            <li>
-              On the phone, turn on <strong>USB debugging</strong> (Settings → Developer options).
-            </li>
-            <li>Connect it to this computer with a USB cable.</li>
-            <li>
-              Press <strong>Start</strong>. The first time, tap <strong>Allow</strong> on the phone.
-            </li>
-          </ol>
-          <p className="muted small">
-            This computer's internet goes to the phone; the computer never uses the phone's. Nothing is installed on the phone. Web and apps work; games
-            and calls (UDP) don't yet.
-          </p>
-        </Modal>
-      )}
     </>
   );
 
-  const base = { id: "usb" as const, label: "USB to phone", icon: Usb, overlay };
+  const card = (
+    <PhoneCard
+      devices={devices}
+      phone={phone}
+      sharing={session ? (phone?.label ?? session.serial) : null}
+      busy={phase !== null}
+      onPick={setPicked}
+    />
+  );
+  const base = { id: "usb" as const, label: "USB to phone", hint: "An Android phone by USB", icon: Usb, overlay, card };
   if (phase) {
     return { ...base, phase: "busy", active: true, action: null, status: PHASE_TEXT[phase] };
   }
@@ -174,11 +158,6 @@ export function useUsb(): ShareMode {
       active: true,
       action: { label: "Stop", run: () => void stop() },
       status: `Sharing with ${phone?.label ?? session.serial} over USB`,
-      detail: (
-        <span className="hero-note">
-          <Info size={13} aria-hidden="true" /> Web and apps work; games and calls (UDP) don't in this mode.
-        </span>
-      ),
     };
   }
   const statusLine = !connected
@@ -199,18 +178,71 @@ export function useUsb(): ShareMode {
         {error}
       </span>
     ) : (devices?.length ?? 0) > 1 ? (
-      <select aria-label="Phone" value={phone?.serial ?? ""} onChange={(e) => setPicked(e.target.value)}>
-        {devices?.map((d) => (
-          <option key={d.serial} value={d.serial}>
-            {phoneLine(d)}
-          </option>
-        ))}
-      </select>
-    ) : undefined,
-    links: (
-      <button className="link-button" onClick={() => setHelp(true)}>
-        <CircleHelp size={13} aria-hidden="true" /> How to connect
-      </button>
+      "More than one phone is connected: pick one on the Phone card."
+    ) : phone?.ready ? (
+      "Press Start to give it this computer's internet."
+    ) : phone ? undefined : (
+      "Plug in an Android phone and follow the steps on the Phone card."
     ),
   };
+}
+
+/**
+ * Home's card for USB to phone: which phone (when more than one is plugged
+ * in) and how to connect one, or, while sharing, what the phone gets.
+ */
+function PhoneCard({
+  devices,
+  phone,
+  sharing,
+  busy,
+  onPick,
+}: {
+  devices: AdbDeviceInfo[] | null;
+  phone: AdbDeviceInfo | undefined;
+  /** The phone's name while it is sharing. */
+  sharing: string | null;
+  busy: boolean;
+  onPick: (serial: string) => void;
+}) {
+  return (
+    <Card
+      title={
+        <span className="title-with-icon">
+          <Smartphone size={15} aria-hidden="true" /> Phone
+        </span>
+      }
+    >
+      {!sharing && (devices?.length ?? 0) > 1 && (
+        <Field label="Phone">
+          <select value={phone?.serial ?? ""} disabled={busy} onChange={(e) => onPick(e.target.value)}>
+            {devices?.map((d) => (
+              <option key={d.serial} value={d.serial}>
+                {phoneLine(d)}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
+      {sharing ? (
+        <p className="quick-text">
+          {sharing} gets this computer's internet over the USB cable. Nothing is installed on it; press Stop before you unplug it.
+        </p>
+      ) : (
+        <ol className="steps quick-steps">
+          <li>
+            On the phone, turn on <strong>USB debugging</strong> (in Developer options).
+          </li>
+          <li>Plug it into this computer.</li>
+          <li>
+            Press <strong>Start</strong>, then tap <strong>Allow</strong> on the phone.
+          </li>
+        </ol>
+      )}
+      <p className="quick-state">
+        <Info size={14} aria-hidden="true" />
+        <span>Web and apps work; games and calls (UDP) don't yet.</span>
+      </p>
+    </Card>
+  );
 }

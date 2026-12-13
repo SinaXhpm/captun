@@ -48,9 +48,9 @@ use crate::{
     door::FirewallDoor,
     engine_glue::{FlowsEnded, Neighbors, OpenWindows},
     env::HostEnv,
+    inbound_names::{self, InboundNames},
     lists::{self, ListStore},
     local_access::{self, ReachView, SharedNetwork},
-    proxy::ProxyServer,
     names::LearnedNames,
     tether,
     traffic::Speeds,
@@ -440,8 +440,8 @@ fn engine_limits() -> captun_engine::EngineLimits {
     ENGINE_LIMITS.get().copied().unwrap_or_default()
 }
 
-/// How long after the routing engine or the proxy server last turned
-/// everyone's new connections away the status still says it is full.
+/// How long after the routing engine last turned everyone's new
+/// connections away the status still says it is full.
 pub(crate) const FULL_SHOWN_FOR: Duration = Duration::from_secs(60);
 
 /// How many offline devices with nothing saved the device list sends the
@@ -588,8 +588,9 @@ pub(crate) struct Hub {
     reach_view: RwLock<Arc<ReachView>>,
     /// The firewall's way in to the web version the native app runs.
     web_door: FirewallDoor,
-    /// The proxy server (`crate::proxy`).
-    pub(crate) proxy: ProxyServer,
+    /// What looks up the names a phone on USB asks its proxy for
+    /// (`crate::inbound_names`).
+    pub(crate) inbound_names: InboundNames,
     /// Set by a GUI that asked the service to stop.
     shutdown: tokio::sync::Notify,
     events: broadcast::Sender<Event>,
@@ -707,10 +708,7 @@ impl Hub {
                 web_door: FirewallDoor::system(DoorKind::WebVersion),
                 #[cfg(test)]
                 web_door: FirewallDoor::untouched(DoorKind::WebVersion),
-                #[cfg(not(test))]
-                proxy: ProxyServer::system(),
-                #[cfg(test)]
-                proxy: ProxyServer::untouched(),
+                inbound_names: InboundNames::default(),
                 shutdown: tokio::sync::Notify::new(),
                 events,
                 started: Instant::now(),
@@ -1158,9 +1156,7 @@ impl Hub {
     }
 
     /// The device the system's neighbor table has at `ip`, whatever the
-    /// device list says: for the proxy server, whose clients are on this
-    /// computer's own networks, where Captun hands out no addresses. Reads
-    /// memory only.
+    /// device list says. Reads memory only.
     pub(crate) fn neighbor_at(&self, ip: IpAddr) -> Option<MacAddr> {
         self.neighbors.device(ip, None)
     }
@@ -1510,7 +1506,6 @@ impl Hub {
             routing: self.routing_status(),
             local_access: self.local_access_status(),
             web_access: self.web_door.standing().for_web(),
-            proxy: self.proxy_status(),
             settings: self.settings_home(),
             settings_notice: lock(&self.settings_notice).clone(),
         }
@@ -1911,7 +1906,7 @@ impl Hub {
         self.stop_dns();
         self.lift_reach().await;
         self.web_door.close().await;
-        self.stop_proxy().await;
+        self.inbound_names.forget();
     }
 
     /// `mac`'s totals now, beside `rates` (bits per second down and up, from
@@ -1982,7 +1977,6 @@ impl Hub {
         // though it is not a hotspot station the registry tracks.
         let reverse_phone = lock(&self.tether).reverse.as_ref().map(|s| s.phone);
         let over_limit = lock(&self.over_limit).clone();
-        let via_proxy = self.proxy.users();
         let profiles: HashMap<MacAddr, &ClientProfile> = config.clients.iter().map(|p| (p.mac, p)).collect();
         // Copied out under the device-list lock, which every new flow and
         // name lookup waits on; the rest is built after it is let go.
@@ -2017,7 +2011,6 @@ impl Hub {
                 inspect_tls: profile.is_some_and(|p| p.inspect_tls),
                 tls_consented: profile.is_some_and(consented),
                 capture: profile.is_some_and(|p| p.capture),
-                via_proxy: via_proxy.contains(&mac),
                 randomized_mac: mac.is_locally_administered(),
                 first_seen_ms: presence.map_or(0, |p| p.first_seen_ms),
                 last_seen_ms: presence.map_or(0, |p| p.last_seen_ms),
@@ -2070,9 +2063,9 @@ impl Hub {
                 (_, None) => {}
             }
         }
-        // The lookups made for proxy clients follow the DNS settings too.
-        if crate::proxy::dns_for_proxies(&previous) != crate::proxy::dns_for_proxies(&config) {
-            self.proxy.follow_dns(&config);
+        // The lookups made for a phone on USB follow the DNS settings too.
+        if inbound_names::dns_for_inbound(&previous) != inbound_names::dns_for_inbound(&config) {
+            self.inbound_names.follow_dns(&config);
         }
         {
             // Policy and config change together under the capacity lock (see
@@ -2152,7 +2145,6 @@ impl Hub {
         }
         self.reconcile_reach().await;
         self.reconcile_web_access().await;
-        self.reconcile_proxy().await;
         // The GUI's settings just arrived: this is when the service "starts".
         if self.awaiting_settings.swap(false, Ordering::SeqCst) {
             self.autostart(false);
@@ -2520,7 +2512,7 @@ impl Hub {
         // A name the phone asks its proxy for is looked up as its own
         // lookups on a shared network would be, and the connection decided
         // by the address it leads to.
-        inbound_config.resolve = Some(crate::proxy::resolver(self, Some(phone)));
+        inbound_config.resolve = Some(inbound_names::resolver(self, phone));
         let inbound = serve_inbound(listener, inbound_config, dispatcher, self.meter.clone(), self.flows.clone());
 
         let plan =

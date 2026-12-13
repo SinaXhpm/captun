@@ -158,7 +158,7 @@ inspection.
 | `captun-outbound` | The `Outbound` trait and its implementations: `Direct` (pinned to an interface with `IP_UNICAST_IF` / `SO_BINDTODEVICE` / `IP_BOUND_IF`), SOCKS5 (auth + UDP ASSOCIATE), HTTP CONNECT over TCP or TLS (HTTPS proxies, certificate checked against the bundled Mozilla roots), `Block`, chaining through `via`, and `Unavailable` for egresses that must fail closed. `Direct` looks names up on the system's resolver for at most 5 s, at most 16 at once for devices' traffic and 8 more kept for the service's own connections (a proxy's server named by host, list downloads), so slow names devices ask for never hold those up (getaddrinfo cannot be stopped, so a stalled one keeps its place until it ends rather than taking more of the shared blocking threads), and `udp_session_to` opens only the socket the target's address family needs; a SOCKS5 proxy opens its relay with it, so a UDP flow through Xray holds one UDP socket, not two. `fetch` downloads a file over HTTP(S) through any of them (online lists). |
 | `captun-xray` | VPN-link egresses through a supervised [Xray-core] sidecar: turns parsed links into Xray JSON, runs the program with the config on stdin, gives every egress its own loopback SOCKS5 inbound with per-run credentials, restarts it with backoff, and scrubs secrets from its log lines. On Windows it runs Xray at low integrity, and settings that would make Xray use files on this computer are refused (`captun_core::link::xray_settings_problem`). Tested end to end against the real program. |
 | `captun-dns` | DNS server (UDP+TCP) with blocklist, overrides, TTL-aware cache and per-device upstreams over UDP/TCP/DoT/DoH. Each query leaves the way the device's rules send its name (by default the device's own egress), so DNS never leaks around a proxy, and names the rules block are answered as blocked. The service runs one resolver, listening at each shared network's gateway while that network is up: the hotspot's address and cable sharing's, whose DHCP names it as the devices' DNS. |
-| `captun-engine` | The routing engine. Userspace TCP stacks (smoltcp: retransmission on timers, fast retransmit, CUBIC congestion control, resets for unknown connections), one per processor, answer every connection a device opens and UDP flows are kept in a table; a `Dispatcher` classifies each flow (admission, rules, egress), and it is relayed through the chosen egress with per-client bandwidth limits and byte accounting. UDP an egress cannot carry (a SOCKS5 proxy that answers UDP ASSOCIATE with "command not supported", which the outbound remembers for a minute, or `udp = "block"`) is refused with ICMP port unreachable rather than dropped silently, so browsers give up on QUIC at once and use HTTPS over TCP. A failed flow keeps refusing its datagrams for 5 s before the egress is tried again, and nothing ever goes out another way. A SOCKS5/HTTP **inbound** drives the same path for traffic that arrives already proxied: reverse tethering, and the proxy server (see *The proxy server* below). Fully tested without a packet device. |
+| `captun-engine` | The routing engine. Userspace TCP stacks (smoltcp: retransmission on timers, fast retransmit, CUBIC congestion control, resets for unknown connections), one per processor, answer every connection a device opens and UDP flows are kept in a table; a `Dispatcher` classifies each flow (admission, rules, egress), and it is relayed through the chosen egress with per-client bandwidth limits and byte accounting. UDP an egress cannot carry (a SOCKS5 proxy that answers UDP ASSOCIATE with "command not supported", which the outbound remembers for a minute, or `udp = "block"`) is refused with ICMP port unreachable rather than dropped silently, so browsers give up on QUIC at once and use HTTPS over TCP. A failed flow keeps refusing its datagrams for 5 s before the egress is tried again, and nothing ever goes out another way. A SOCKS5/HTTP **inbound** drives the same path for traffic that arrives already proxied: a phone on USB (reverse tethering). Fully tested without a packet device. |
 | `captun-platform` | Hotspot backends (Windows: Mobile hotspot, falling back to the WLAN hosted network; Linux: NetworkManager, falling back to hostapd; macOS: observes the system's Internet Sharing) and interface discovery. The routing engine and capture steer by interface name, so any adapter the computer itself uses for internet (Ethernet, Wi-Fi, a VPN adapter) is a `direct` egress like any other. |
 | `captun-adb` | Captun's **built-in adb**: a native USB Android Debug Bridge client (via [`adb_client`] over libusb, compiled into the service — device discovery, CNXN/AUTH with a persistent RSA key, shell, install), so no external `adb` binary or Android platform-tools is needed. Drives no-app reverse tethering (the phone uses this computer's internet over the RNDIS/NCM link), with a post-session safety notice. Operations are modelled as pure, unit-tested `AdbOp` plans. |
 | `captun-usbdriver` | Captun's **USB driver for Android phones** on Windows: an INF that binds Windows' own WinUSB to every phone's USB debugging (ADB) interface by its compatible ID, a catalog for it signed on the computer with a one-off certificate whose key is destroyed once it has signed, and installing, removing and detecting it over the certificate stores, the driver store and the devices plugged in (see [USB driver for phones on Windows](#usb-driver-for-phones-on-windows)). Elsewhere it reports that no driver is needed. |
@@ -1237,107 +1237,6 @@ browser, and the window buttons are not drawn.
   devices' own addresses on it rather than everything arriving there
   (`ReachConfig::also_way_out`): otherwise no one could reach the page.
 
-## The proxy server
-
-`proxy.enabled` (the **Proxy** page) lets a device or a single program go
-online through Captun without joining a network it shares: it names this
-computer as its proxy. The service listens on one port (`proxy.port`, 7374)
-for both kinds, SOCKS5 and HTTP, told apart by the first byte of a
-connection; `captun-engine`'s proxy inbound (`inbound.rs`), which reverse
-tethering already used for one phone, serves it with each connection
-attributed to the address it comes from (`InboundClient::Peer`).
-
-- **Who it answers.** It listens on every network of this computer, or on
-  this computer alone (`proxy.other_devices`, on by default; then the
-  address is 127.0.0.1). It closes, unread, a connection from any address
-  that is not a private one, whatever the firewall lets through. On Windows
-  the service opens the firewall for itself first (the same
-  `listen_firewall` as for the web version: its own program file, TCP on
-  that port, from `LocalSubnet` only, group "Captun proxy server") and only
-  then listens, so the system never asks about it; the rule goes when the
-  setting is turned off, when the port changes, when the service stops, and
-  as a leftover when it starts (`crate::door`, one `FirewallDoor` each for
-  the web version and the proxy server). A port another program holds is
-  said in plain words in `ServiceStatus::proxy` and tried again every 10 s.
-  When anything it listens with changes (port, who may use it, kinds, name
-  or password) it is started anew, which ends the connections let in before.
-- **A name and password** are optional (`proxy.username`, `proxy.password`:
-  RFC 1929 for SOCKS5, `Basic` for HTTP; compared in constant time). Both
-  travel in the clear, as those protocols have it, so they keep neighbours
-  out rather than keep a secret on a network others watch. Five wrong tries
-  from an address (an IPv6 /64 counts as one) with less than a minute
-  between them and it is not answered for a minute; more guessers than can
-  be remembered wait rather than go uncounted. A request with no sign-in at
-  all is a browser's first and is not counted. Android's own Wi-Fi proxy
-  setting has no place for a name and password, which the page says.
-- **Limits.** 2048 connections at once, 512 from one address, 30 s to say
-  where a connection wants to go, a request head of 64 KB at most. A
-  connection that is refused or cannot be carried is closed; stopping the
-  inbound ends every connection it carries.
-- **Whose a connection is** (`crate::proxy`, `Hub::proxy_identify`). A
-  device on one of this computer's networks is told by its hardware address
-  from the system's neighbor table, so it is the same device in the device
-  list whichever way it comes: one that is blocked stays blocked, one with
-  an outbound of its own goes out through it. An address the table does not
-  have yet is looked for in it for up to 0.7 s more (a device that just
-  connected is in the next reading); only then does the address stand for a
-  device of its own, with a made-up, locally administered hardware address
-  that is the same every time (an address across a router, where no
-  hardware address shows). Programs on this computer are one device,
-  "This computer". An address nobody was told for is refused.
-- **Names.** Most proxy clients ask for a name, where a device on a shared
-  network would look the name up and ask for the address. The inbound hands
-  every request to a resolver before the flow is decided
-  (`captun_engine::Resolve`), and the service looks the name up exactly as
-  that device's own lookups are answered (`DnsHandler::addresses`:
-  blocklist, overrides, the device's rules, the cache, its DNS server
-  through its outbound, the lookup log), with a resolver of its own that
-  runs whether or not a network is shared (with Captun's DNS turned off:
-  plain lookups, no blocking, as for devices whose traffic Captun carries).
-  The flow is then decided by the address, like any device's: rules by
-  address range apply, and a name that leads to this computer, another
-  device or the home network is held to "what devices can reach" as the
-  address itself is. One of Captun's own devices (on a network it shares)
-  is reached from a proxy client, or from a phone on USB, only as devices
-  reach each other (`network.isolate_clients`), never because the home
-  network may be reached: that would let the home network into them. The
-  name is remembered for the device, so rules about
-  names go by it when the connection names none itself. A blocked name is
-  told to the client at once (SOCKS5 "not allowed", HTTP 403), one that
-  cannot be found as such (SOCKS5 "host unreachable", HTTP 502);
-  "localhost" is refused without asking anyone. The USB phone proxy uses
-  the same resolver, with the phone as the device. While "make devices use
-  Captun's DNS" (`dns.enforce`) is on, a connection through the proxy to
-  any DNS server (TCP port 53) is answered by Captun's DNS as that device,
-  as a hotspot device's query to any DNS server is.
-- **Deciding and carrying** is the call the routing engine makes
-  (`engine_glue::forward_for`, after `refused_locally`): admission, rules,
-  time windows, the device's outbound and its backup, speed limits, pause,
-  allowance, the Capture page, usage. A client is told "connected" before
-  the flow is decided, because the rules may go by the name it says next
-  (TLS's SNI), which it only says once it believes it is connected; a flow
-  the rules then refuse is closed. Open flows end at a reset of their
-  device and at a recheck that no longer lets them through, as the
-  engine's do.
-- **HTTP.** `CONNECT` becomes a tunnel. A plain request (`GET http://…`)
-  is sent on as the website expects it: the path alone in its first line,
-  `Host` set from the link (never the client's own header), what was meant
-  for the proxy left out (`Proxy-Authorization`, `Proxy-Connection`), and
-  `Connection: close`, so the next request, which may be for another
-  website, comes on a connection of its own. A header line carried on from
-  the line before is refused, since it could bring back what was left out.
-  Opened like a website, the port answers that it is a proxy and how to use
-  it. SOCKS5 carries `CONNECT` only: no UDP, which the page says.
-- **The device list.** A device that opened a connection in the last two
-  minutes, or has one open, is listed as online with the addresses it comes
-  from (`Hub::proxy_clients`, merged into the monitor's snapshot after the
-  hotspot's stations and the cable network's leases, so a device that is on
-  both keeps its place); `ClientView::via_proxy` marks it, and the top bar
-  counts the proxy server as sharing. The hotspot's device limit does not
-  count them.
-- **Other systems.** On Linux the firewall is the user's to open (the page
-  says so); nothing else differs.
-
 ## VPN links (Xray sidecar)
 
 VLESS (incl. REALITY and XTLS Vision), VMess, Trojan, Shadowsocks (incl.
@@ -1458,6 +1357,20 @@ mode in which this computer uses a phone's connection.
     egress, rules, limits and traffic stats all apply. Carries proxy-aware
     TCP/HTTPS only — no UDP, and apps that ignore the system proxy are not
     covered.
+  - *Names:* most apps ask the proxy for a name, where a device on a shared
+    network would look the name up and ask for the address. The inbound hands
+    every request to a resolver before the flow is decided
+    (`captun_engine::Resolve`, `crate::inbound_names`), which looks the name up
+    exactly as the phone's own lookups would be answered
+    (`DnsHandler::addresses`: blocklist, overrides, the phone's rules, the
+    cache, its DNS server through its outbound, the lookup log; with Captun's
+    DNS turned off, plain lookups). The flow is then decided by the address,
+    so rules by address range apply, and a name that leads to this computer,
+    another device or the home network is held to "what devices can reach" as
+    the address itself is (one of Captun's own devices only as devices reach
+    each other, never because the home network may be reached). The name is
+    remembered for the phone, so rules about names go by it. A blocked name is
+    refused at once; "localhost" is refused without asking anyone.
   - *Helper (full coverage):* a pushed helper's VPN would carry all traffic
     including UDP. The plan exists; the helper binary is not bundled yet, so the
     service reports it unsupported and falls back to the default.
@@ -1804,9 +1717,14 @@ review of the key path and the terminator.
    and the platform pieces exist — admin prompt, `/var/run` paths, Internet
    Sharing observer, pf-based cable sharing — but nothing has run on a Mac
    yet), then Android (root).
-9. **Proxy server (done):** see [The proxy server](#the-proxy-server). Still
-   to do: SOCKS5's UDP, and trying it with real phones and apps on a real
-   network (so far it is tested end to end on one computer).
+9. **Proxy server:** Captun had one (HTTP and SOCKS5 on one port, for devices
+   on this computer's networks) until November 2026. It moved out, to become
+   an app of its own, and Captun stays a net-sharing app; its code and its
+   description are kept at the git tag `proxy-server-source`. What the phone
+   on USB shares with it stayed: the inbound and the way names are looked up
+   (`crate::inbound_names`). A firewall rule an older Captun left for it is
+   lifted when the service starts, and a `[proxy]` section in saved settings
+   is left out.
 
 ## Development
 

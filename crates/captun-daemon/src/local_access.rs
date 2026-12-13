@@ -111,22 +111,12 @@ impl ReachView {
         Self { networks: networks.iter().map(|n| n.subnet).collect(), own, reach: Some(reach), web_port }
     }
 
-    /// Whether `address` is one of this computer's own.
-    pub(crate) fn is_own(&self, address: IpAddr) -> bool {
-        self.own.contains(&address)
-    }
-
-    /// Whether `address` lies on a network Captun shares.
-    pub(crate) fn shares(&self, address: IpAddr) -> bool {
-        matches!(address, IpAddr::V4(v4) if self.networks.iter().any(|net| net.contains(&v4)))
-    }
-
     /// Whether a device at `client` may not reach `destination`, over TCP
     /// at `tcp_port` when that is how. Devices outside every shared network
     /// (a phone on USB) follow the same settings.
     pub(crate) fn refuses(&self, client: IpAddr, destination: IpAddr, tcp_port: Option<u16>) -> bool {
         // An IPv4 address written as an IPv6 one (::ffff:192.168.1.50) is
-        // that IPv4 address: a proxy's client can ask for it that way, and
+        // that IPv4 address: a phone can ask its proxy for it that way, and
         // some systems then connect over IPv4.
         let (client, destination) = (client.to_canonical(), destination.to_canonical());
         // Never this computer's loopback, whatever the settings: services
@@ -148,10 +138,10 @@ impl ReachView {
                 return !reach.each_other;
             }
             // One of Captun's devices, asked for by a device on none of its
-            // networks: a proxy server's client, a phone on USB. That is
-            // devices reaching each other too; under "the home network"
-            // instead, letting Captun's devices reach the home network would
-            // let the home network reach into them through the proxy.
+            // networks: a phone on USB. That is devices reaching each other
+            // too, never "the home network": letting Captun's devices reach
+            // the home network must not let anything outside Captun's
+            // networks reach into them.
             if shared(&destination) && !shared(&client) {
                 return !reach.each_other;
             }
@@ -265,7 +255,7 @@ mod tests {
         }
     }
 
-    /// A proxy's client can write an IPv4 address as an IPv6 one. It is the
+    /// A phone asking its proxy can write an IPv4 address as an IPv6 one. It is the
     /// same place, this computer's own addresses included.
     #[test]
     fn an_ipv4_address_written_as_ipv6_is_held_to_the_same_settings() {
@@ -299,9 +289,9 @@ mod tests {
         assert!(!ReachView::new::<u8>(&[], ALL, None, &ifaces()).refuses(phone, "192.168.1.1".parse().unwrap(), None));
     }
 
-    /// A proxy server's client is on this computer's own network, not on one
-    /// Captun shares. Reaching a device on one of those is devices reaching
-    /// each other, whatever the home network may reach.
+    /// A device on none of the networks Captun shares (a phone on USB, or
+    /// one on this computer's own network) reaching a device on one of those
+    /// is devices reaching each other, whatever the home network may reach.
     #[test]
     fn a_device_on_none_of_captuns_networks_reaches_its_devices_only_as_devices_reach_each_other() {
         let neighbour: IpAddr = "192.168.1.7".parse().unwrap();

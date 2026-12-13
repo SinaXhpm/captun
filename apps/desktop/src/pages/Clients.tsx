@@ -133,11 +133,6 @@ export function Clients() {
                         hotspot full
                       </span>
                     )}
-                    {c.via_proxy && (
-                      <span className="tag" title="It goes online through Captun's proxy server, not on a network Captun shares.">
-                        proxy
-                      </span>
-                    )}
                     {c.inspect_tls && c.tls_consented && <span className="tag tag-warn">HTTPS inspected</span>}
                     {c.capture && (
                       <span className="tag tag-accent" title="Its connections show on the Capture page.">
