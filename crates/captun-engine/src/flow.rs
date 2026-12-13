@@ -1369,6 +1369,9 @@ mod tests {
     #[tokio::test]
     async fn a_direct_flows_big_answers_come_whole_after_the_first() {
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // macOS sends no datagram bigger than the socket's send buffer, 9216
+        // bytes unless it is raised.
+        socket2::SockRef::from(&server).set_send_buffer_size(1 << 16).unwrap();
         let destination = TargetAddr::Ip(server.local_addr().unwrap());
         let session = direct().udp_session().await.unwrap();
         session.send_to(b"hello", &destination).await.unwrap();

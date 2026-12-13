@@ -22,6 +22,12 @@ permissions:
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
+  # Rust 1.100 moved build scripts' folders a level deeper, and tauri-build
+  # 2.6 (in Cargo.lock) then copies the bundled programs onto a folder and
+  # fails. Releases stay on 1.99.1, the Rust they were tried with, until
+  # Tauri is moved to 2.13 / tauri-build 2.8, which find the folder either way.
+  # This overrides rust-toolchain.toml's "stable".
+  RUSTUP_TOOLCHAIN: "1.99.1"
 
 jobs:
   build:
@@ -77,7 +83,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # the stable branch, as of 2026-10-20
         with:
-          toolchain: stable
+          toolchain: "1.99.1"
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

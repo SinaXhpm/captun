@@ -888,7 +888,10 @@ mod tests {
         let _cleanup_probe = UserKeyCleanup(probe.clone());
         let text = provider.create_key(&probe, entries, ffi::Scope::User).unwrap().security_sddl().unwrap();
         let me = text.strip_prefix("O:").and_then(|rest| rest.split("D:").next()).unwrap().to_owned();
-        assert!(me.starts_with("S-1-5-"), "{text}");
+        // An administrator's keys belong to Administrators (BA) instead, as
+        // on CI machines, where the tests run as an administrator.
+        let administrator = me == "BA";
+        assert!(administrator || me.starts_with("S-1-5-"), "{text}");
 
         // The owner set the way the CA's key sets Administrators.
         let name = user_key();
@@ -913,10 +916,12 @@ mod tests {
         assert!(text.starts_with(&format!("O:{me}D:P")), "the owner given: {text}");
         assert!(text.contains(";;;SY)") && text.contains(";;;BA)"), "{text}");
         assert_eq!(text.matches('(').count(), 3, "only the entries given: {text}");
-        assert_eq!(
-            sddl::check_private(&text),
-            Err(sddl::Refusal::Finding("it belongs to an account other than SYSTEM or Administrators"))
-        );
+        if !administrator {
+            assert_eq!(
+                sddl::check_private(&text),
+                Err(sddl::Refusal::Finding("it belongs to an account other than SYSTEM or Administrators"))
+            );
+        }
         // Captun's own key, written the way Windows writes the rights, passes.
         let rights = text.split("(A;;").nth(1).and_then(|entry| entry.split(';').next()).unwrap();
         let captuns = format!("O:BAD:P(A;;{rights};;;SY)(A;;{rights};;;BA)");
