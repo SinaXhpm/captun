@@ -1,0 +1,186 @@
+# Builds Captun's installers when a version tag is pushed (git tag v0.1.0 &&
+# git push origin v0.1.0) and puts them on a draft GitHub release, for a
+# person to check and publish:
+#   - Windows: the setup (.exe), with the service, Xray-core and WinDivert.
+#   - Linux x86-64: the app as .deb, .rpm and AppImage. Built on Ubuntu 22.04,
+#     so they run on Ubuntu 22.04, Debian 12, Fedora 37 and newer.
+#   - Linux x86-64 and ARM64: the captun-server packages (.deb, .rpm) for a
+#     computer without a desktop, managed from a browser.
+# macOS is left out until Captun has run on a Mac.
+#
+# Run by hand (Actions tab), it builds everything and publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - name: Linux x86-64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,rpm,appimage
+          - name: Linux ARM64 (server)
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            bundles: ""
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      BUNDLES: ${{ matrix.bundles }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The tag must name the version the files carry, so an installer never
+      # says another version than its release.
+      - name: Check the version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          for f in apps/desktop/src-tauri/tauri.conf.json apps/desktop/package.json; do
+            grep -q "\"version\": \"$VERSION\"" "$f" || { echo "$f does not say version $VERSION" >&2; exit 1; }
+          done
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$VERSION" ]; then
+            echo "The tag $REF_NAME does not match version $VERSION in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "Version $VERSION"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # the stable branch, as of 2026-10-20
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      # The app's window libraries only where the app is built; rpm brings
+      # rpmbuild for the server .rpm.
+      - name: Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config file \
+            libudev-dev libssl-dev rpm
+          if [ -n "$BUNDLES" ]; then
+            sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev librsvg2-dev \
+              patchelf xdg-utils desktop-file-utils
+          fi
+
+      - name: npm packages
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: The app and its installers
+        if: matrix.bundles != ''
+        shell: bash
+        env:
+          # linuxdeploy (the AppImage) runs without FUSE, and leaves libraries
+          # unstripped: its strip does not know newer libraries' sections.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
+        run: node scripts/release.mjs --target "$TARGET" --bundles "$BUNDLES"
+
+      - name: The service, the web version, Xray and the pages
+        if: matrix.bundles == ''
+        run: |
+          node scripts/fetch-xray.mjs --target "$TARGET"
+          cargo build --release -p captun-daemon -p captun-web --target "$TARGET"
+          (cd apps/desktop && npm run build)
+
+      - name: Server packages
+        if: runner.os == 'Linux'
+        run: |
+          bash packaging/linux/build-server.sh "$TARGET" "target/$TARGET/release" \
+            "apps/desktop/src-tauri/binaries/xray-$TARGET" apps/desktop/dist out
+
+      - name: Collect the files
+        shell: bash
+        run: |
+          mkdir -p out
+          B="target/$TARGET/release/bundle"
+          case "$TARGET" in
+            x86_64-pc-windows-msvc) cp "$B"/nsis/*-setup.exe out/ ;;
+            x86_64-unknown-linux-gnu) cp "$B"/deb/*.deb "$B"/rpm/*.rpm "$B"/appimage/*.AppImage out/ ;;
+          esac
+          ls -la out
+
+      - name: Quick checks
+        shell: bash
+        run: |
+          D="target/$TARGET/release"
+          "$D/captun-daemon" --version
+          if [ "$RUNNER_OS" = Linux ]; then
+            # The newest C library the programs ask for: the oldest system they run on.
+            for p in captun-daemon captun-web; do
+              echo "$p needs $(objdump -T "$D/$p" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+            done
+            for d in out/*.deb; do dpkg-deb -f "$d" Package Version Architecture; done
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: captun-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    # Only this job writes: it puts the files on the release.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: files
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: files
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" files/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" files/* --repo "$GITHUB_REPOSITORY" --draft \
+              --title "Captun $TAG" --notes "Installers for Captun $TAG."
+          fi

@@ -4,7 +4,11 @@
 // service finds Xray next to itself and the app finds the web version
 // ("Manage from other devices") next to itself.
 //
-// Usage: node scripts/release.mjs [--target <rust-target-triple>]
+// Usage: node scripts/release.mjs [--target <rust-target-triple>] [--bundles <list>]
+//
+// --bundles picks the installer kinds, as `tauri build --bundles` takes them
+// (for example nsis, or deb,rpm,appimage); without it, every kind the
+// platform has.
 //
 // Development builds (`cargo build`, `npx tauri dev`) do not need this; they
 // only need `node scripts/fetch-xray.mjs` once for VPN links to work.
@@ -36,6 +40,12 @@ if (!/^[a-z0-9_]+(-[a-z0-9_]+){2,3}$/.test(target ?? "")) {
   process.exit(1);
 }
 const exe = target.includes("windows") ? ".exe" : "";
+const b = process.argv.indexOf("--bundles");
+const bundles = b === -1 ? null : process.argv[b + 1];
+if (bundles !== null && !/^[a-z]+(,[a-z]+)*$/.test(bundles ?? "")) {
+  console.error(`Not a list of installer kinds: ${bundles}`);
+  process.exit(1);
+}
 
 run("node", [join("scripts", "fetch-xray.mjs"), "--target", target]);
 run("node", [join("scripts", "fetch-windivert.mjs"), "--target", target]);
@@ -55,4 +65,4 @@ if (target === "x86_64-pc-windows-msvc") {
   writeFileSync(overlay, JSON.stringify({ bundle: { resources } }, null, 2));
   configs.push("--config", overlay);
 }
-run("npx", ["tauri", "build", "--target", target, ...configs], desktop);
+run("npx", ["tauri", "build", "--target", target, ...configs, ...(bundles ? ["--bundles", bundles] : [])], desktop);

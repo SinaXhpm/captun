@@ -25,8 +25,9 @@ root and without installing any app on the phone. On a server or a Raspberry
 Pi with no screen, Captun runs as a service that you manage from any browser,
 your phone's included.
 
-> **Status:** under active development. There is no release yet; you can build
-> it from source (see [Build from source](#build-from-source)).
+> **Status:** early and under active development. The first release, 0.1.0,
+> is for Windows and Linux: [download it](https://github.com/SinaXhpm/captun/releases/latest),
+> or build it from source (see [Build from source](#build-from-source)).
 
 ## Screenshots
 
